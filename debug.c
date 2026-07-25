@@ -1,3 +1,4 @@
+//go:build ignore
 #include <stdio.h>
 #include <stdarg.h>
 
