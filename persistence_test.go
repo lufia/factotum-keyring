@@ -346,7 +346,7 @@ func TestPersistentServerIntegration(t *testing.T) {
 	input := []byte{0, 1, 0xff, '='}
 	path, _, callErr := collection.CreateItem(
 		map[string]dbus.Variant{itemInterface + ".Attributes": dbus.MakeVariant(map[string]string{"service": "integration"})},
-		Secret{Session: session, Value: input, ContentType: "application/octet-stream"}, false)
+		Secret{Session: session, Value: input, ContentType: "application/octet-stream"}, false, testSender)
 	if callErr != nil {
 		t.Fatalf("CreateItem: %v", callErr)
 	}
@@ -357,7 +357,7 @@ func TestPersistentServerIntegration(t *testing.T) {
 	if callErr := item.Set(itemInterface, "Label", dbus.MakeVariant("updated")); callErr != nil {
 		t.Fatalf("Set label: %v", callErr)
 	}
-	if callErr := item.SetSecret(Secret{Session: session, Value: []byte{2, 3, 0xff}, ContentType: "application/octet-stream"}); callErr != nil {
+	if callErr := item.SetSecret(Secret{Session: session, Value: []byte{2, 3, 0xff}, ContentType: "application/octet-stream"}, testSender); callErr != nil {
 		t.Fatalf("SetSecret: %v", callErr)
 	}
 	restarted := newPersistentServer()
@@ -366,7 +366,7 @@ func TestPersistentServerIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded := &itemObject{server: restarted, path: path}
-	result, callErr := loaded.GetSecret(restartedSession)
+	result, callErr := loaded.GetSecret(restartedSession, testSender)
 	if callErr != nil {
 		t.Fatalf("GetSecret after restart: %v", callErr)
 	}
@@ -562,6 +562,7 @@ func TestCreateItemKeepsPersistedItemWhenFactotumApplyFails(t *testing.T) {
 		map[string]dbus.Variant{itemInterface + ".Label": dbus.MakeVariant("Example")},
 		Secret{Session: session, Value: []byte("secret")},
 		false,
+		testSender,
 	); err == nil {
 		t.Fatal("CreateItem succeeded when applying Factotum keys failed")
 	}
@@ -577,7 +578,7 @@ func TestCreateItemKeepsPersistedItemWhenFactotumApplyFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := &itemObject{server: s, path: path}
-	secret, getErr := item.GetSecret(session)
+	secret, getErr := item.GetSecret(session, testSender)
 	if getErr != nil || string(secret.Value) != "secret" {
 		t.Fatalf("GetSecret after resynchronization = %q, %v", secret.Value, getErr)
 	}
