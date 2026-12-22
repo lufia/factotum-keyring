@@ -1247,7 +1247,10 @@ func (l *legacyService) OpenSession(algorithm string, input dbus.Variant, sender
 }
 
 func (s *server) handleNameOwnerChanged(signal *dbus.Signal) error {
-	if signal == nil || signal.Name != "org.freedesktop.DBus.NameOwnerChanged" || len(signal.Body) != 3 {
+	if signal == nil || signal.Name != "org.freedesktop.DBus.NameOwnerChanged" {
+		return nil
+	}
+	if len(signal.Body) != 3 {
 		return errors.New("invalid NameOwnerChanged signal")
 	}
 	name, nameOK := signal.Body[0].(string)
@@ -1386,6 +1389,9 @@ func run(debug bool) error {
 			}
 			return nil
 		case dbusSignal := <-dbusSignals:
+			if dbusSignal == nil || dbusSignal.Name != "org.freedesktop.DBus.NameOwnerChanged" {
+				continue
+			}
 			if err := s.handleNameOwnerChanged(dbusSignal); err != nil {
 				log.Printf("handle D-Bus name owner change: %v", err)
 			}
