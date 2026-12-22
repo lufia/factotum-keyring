@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"9fans.net/go/plan9"
+	"github.com/forsyth/auth/secstore"
 	dbus "github.com/godbus/dbus/v5"
 )
 
@@ -293,11 +294,50 @@ func TestFactotumApplyIntegration(t *testing.T) {
 	}
 }
 
+func openSecstoreIntegrationBackend(t *testing.T) *secstoreBackend {
+	t.Helper()
+	password := []byte(os.Getenv("SECSTORE_PASSWORD"))
+	if len(password) == 0 {
+		t.Fatal("SECSTORE_PASSWORD is required by this destructive integration test")
+	}
+	var session *secstore.Secstore
+	var fileKey []byte
+	var err error
+	withSecretMode(func() {
+		session, fileKey, err = openSecstoreWithCredentials(password, func() (string, error) {
+			pin := os.Getenv("SECSTORE_PIN")
+			if pin == "" {
+				return "", errors.New("SECSTORE_PIN is required by this integration test")
+			}
+			return pin, nil
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &secstoreBackend{session: session, fileKey: fileKey}
+	t.Cleanup(backend.Close)
+	return backend
+}
+
+func TestSecstoreBackendRequiresAuthenticatedSession(t *testing.T) {
+	backend := &secstoreBackend{}
+	if _, _, _, err := backend.Load(); err == nil {
+		t.Fatal("Load succeeded without interactive credentials")
+	}
+	if err := backend.Save(collectionMetadata{}, nil); err == nil {
+		t.Fatal("Save succeeded without an authenticated secstore session")
+	}
+	if err := backend.Remove(); err == nil {
+		t.Fatal("Remove succeeded without an authenticated secstore session")
+	}
+}
+
 func TestSecstoreIntegration(t *testing.T) {
 	if os.Getenv("SECSTORE_DESTRUCTIVE_INTEGRATION_TEST") != "1" {
 		t.Skip("requires a disposable secstore account; overwrites its keyring file")
 	}
-	backend := secstoreBackend{}
+	backend := openSecstoreIntegrationBackend(t)
 	record := &storedRecord{itemRecord: &itemRecord{
 		path:           "/org/freedesktop/secrets/collection/login/1",
 		collectionPath: loginCollectionPath,
@@ -307,7 +347,7 @@ func TestSecstoreIntegration(t *testing.T) {
 	if err := backend.Save(collectionMetadata{label: "Login"}, []*storedRecord{record}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
-	_, records, _, err := backend.Load()
+	_, records, _, err := loadSecstoreSession(backend.session, backend.fileKey)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -322,7 +362,7 @@ func TestPersistentServerIntegration(t *testing.T) {
 		os.Getenv("FACTOTUM_DESTRUCTIVE_INTEGRATION_TEST") != "1" || os.Getenv("NAMESPACE") == "" {
 		t.Skip("requires disposable secstore and Factotum instances")
 	}
-	backend := secstoreBackend{}
+	backend := openSecstoreIntegrationBackend(t)
 	if err := backend.Save(collectionMetadata{label: "Login"}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -338,9 +378,10 @@ func TestPersistentServerIntegration(t *testing.T) {
 		}
 	}()
 	s := newPersistentServer()
+	s.backend = backend
 	session := openTestSession(t, s)
 	collection := s.login
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatal(err)
 	}
 	input := []byte{0, 1, 0xff, '='}
@@ -362,7 +403,7 @@ func TestPersistentServerIntegration(t *testing.T) {
 	}
 	restarted := newPersistentServer()
 	restartedSession := openTestSession(t, restarted)
-	if _, _, err := restarted.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(restarted); err != nil {
 		t.Fatal(err)
 	}
 	loaded := &itemObject{server: restarted, path: path}
@@ -377,7 +418,8 @@ func TestPersistentServerIntegration(t *testing.T) {
 	if _, callErr := restarted.login.Delete(); callErr != nil {
 		t.Fatalf("Delete collection: %v", callErr)
 	}
-	_, records, exists, err := backend.Load()
+	verificationBackend := openSecstoreIntegrationBackend(t)
+	_, records, exists, err := loadSecstoreSession(verificationBackend.session, verificationBackend.fileKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -483,10 +525,10 @@ func TestUnlockLoadsBackendOnce(t *testing.T) {
 	if s.login.created != 0 || s.login.modified != 0 {
 		t.Fatal("timestamps must be unknown before unlock")
 	}
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatalf("first Unlock: %v", err)
 	}
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatalf("second Unlock: %v", err)
 	}
 	if backend.loads != 1 || backend.applies != 1 {
@@ -507,7 +549,7 @@ func TestUnlockClearsPartialKeysOnApplyFailure(t *testing.T) {
 	backend := &testKeyringBackend{applyError: errors.New("unavailable")}
 	s := newServer()
 	s.backend = backend
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err == nil {
+	if err := unlockTestServer(s); err == nil {
 		t.Fatal("Unlock succeeded when Factotum failed")
 	}
 	if s.loaded || backend.applies != 2 {
@@ -519,7 +561,7 @@ func TestUnlockReturnsBackendError(t *testing.T) {
 	backend := &testKeyringBackend{loadError: errors.New("unavailable")}
 	s := newServer()
 	s.backend = backend
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err == nil {
+	if err := unlockTestServer(s); err == nil {
 		t.Fatal("Unlock succeeded with unavailable backend")
 	}
 	if s.loaded {
@@ -540,7 +582,7 @@ func TestUnlockValidatesRecordsBeforeApplying(t *testing.T) {
 	}}
 	s := newServer()
 	s.backend = backend
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err == nil {
+	if err := unlockTestServer(s); err == nil {
 		t.Fatal("Unlock accepted duplicate item IDs")
 	}
 	if backend.applies != 0 {
@@ -554,7 +596,7 @@ func TestCreateItemKeepsPersistedItemWhenFactotumApplyFails(t *testing.T) {
 	session := openTestSession(t, s)
 	s.backend = backend
 	collection := s.login
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatal(err)
 	}
 	backend.applyError = errors.New("factotum unavailable")
@@ -574,7 +616,7 @@ func TestCreateItemKeepsPersistedItemWhenFactotumApplyFails(t *testing.T) {
 		t.Fatal("server did not mark Factotum for resynchronization")
 	}
 	backend.applyError = nil
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatal(err)
 	}
 	item := &itemObject{server: s, path: path}

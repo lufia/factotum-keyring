@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,12 +25,74 @@ func openTestSession(t *testing.T, s *server) dbus.ObjectPath {
 	return path
 }
 
+func unlockTestServer(s *server) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.backend.(*secstoreBackend); ok {
+		password := []byte(os.Getenv("SECSTORE_PASSWORD"))
+		promptPIN := func() (string, error) {
+			pin := os.Getenv("SECSTORE_PIN")
+			if pin == "" {
+				return "", errors.New("SECSTORE_PIN is required by this integration test")
+			}
+			return pin, nil
+		}
+		return s.unlockWithCredentials(password, promptPIN)
+	}
+	return s.unlock()
+}
+
+type credentialTestBackend struct {
+	*testKeyringBackend
+	needsPIN             bool
+	password             []byte
+	pin                  string
+	loadsWithCredentials int
+	loadComplete         chan struct{}
+}
+
+func (b *credentialTestBackend) LoadWithCredentials(password []byte, requestPIN func() (string, error)) (collectionMetadata, []*storedRecord, bool, error) {
+	if b.loadComplete != nil {
+		defer close(b.loadComplete)
+	}
+	b.loadsWithCredentials++
+	b.password = append([]byte(nil), password...)
+	if b.needsPIN {
+		var err error
+		b.pin, err = requestPIN()
+		if err != nil {
+			return collectionMetadata{}, nil, false, err
+		}
+	}
+	return b.testKeyringBackend.Load()
+}
+
+func waitForUnlockFlow(t *testing.T, s *server) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		s.mu.Lock()
+		done := s.unlockFlow == nil
+		s.mu.Unlock()
+		if done {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline:
+			t.Fatal("unlock prompt flow did not finish")
+		}
+	}
+}
+
 func TestCreateAndGetItem(t *testing.T) {
 	s := newServer()
 	session := openTestSession(t, s)
 	s.backend = &testKeyringBackend{}
 	collection := s.login
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatal(err)
 	}
 
@@ -77,6 +142,202 @@ func TestCreateAndGetItem(t *testing.T) {
 	}
 }
 
+func TestUnlockPromptCoalescesAndRequestsOptionalPIN(t *testing.T) {
+	backend := &credentialTestBackend{
+		testKeyringBackend: &testKeyringBackend{},
+		needsPIN:           true,
+	}
+	s := newServer()
+	s.backend = backend
+	var pinentryCalls int
+	s.pinentry = func(_, _, prompt string) (string, error) {
+		pinentryCalls++
+		if strings.Contains(prompt, "PIN") {
+			return "test-pin", nil
+		}
+		return "test-password", nil
+	}
+
+	_, firstPrompt, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}, testSender)
+	if err != nil || firstPrompt == "/" {
+		t.Fatalf("first Unlock prompt = %q, %v", firstPrompt, err)
+	}
+	_, duplicatePrompt, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}, testSender)
+	if err != nil || duplicatePrompt != firstPrompt {
+		t.Fatalf("duplicate Unlock prompt = %q, %v; want %q", duplicatePrompt, err, firstPrompt)
+	}
+	otherSender := dbus.Sender(":test.2")
+	_, secondPrompt, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}, otherSender)
+	if err != nil || secondPrompt == "/" || secondPrompt == firstPrompt {
+		t.Fatalf("second client prompt = %q, %v", secondPrompt, err)
+	}
+	if backend.loadsWithCredentials != 0 || pinentryCalls != 0 {
+		t.Fatal("Unlock started authentication before Prompt was called")
+	}
+
+	s.mu.Lock()
+	first, second := s.prompts[firstPrompt], s.prompts[secondPrompt]
+	s.mu.Unlock()
+	if first.Prompt("", otherSender) == nil {
+		t.Fatal("Prompt accepted a different client's sender")
+	}
+	if first.Prompt("", testSender) != nil || second.Prompt("", otherSender) != nil {
+		t.Fatal("Prompt failed for an owning client")
+	}
+	waitForUnlockFlow(t, s)
+	if !s.loaded || backend.loadsWithCredentials != 1 || pinentryCalls != 2 || backend.pin != "test-pin" {
+		t.Fatalf("unlock state: loaded=%v credential loads=%d pinentry calls=%d pin=%q",
+			s.loaded, backend.loadsWithCredentials, pinentryCalls, backend.pin)
+	}
+	if string(backend.password) != "test-password" {
+		t.Fatalf("password = %q", backend.password)
+	}
+	if len(s.prompts) != 0 {
+		t.Fatalf("completed prompts remain exported: %v", s.prompts)
+	}
+}
+
+func TestUnlockPromptFailureRequiresNewUnlockAndDismissalDoesNotAuthenticate(t *testing.T) {
+	backend := &credentialTestBackend{testKeyringBackend: &testKeyringBackend{loadError: errors.New("bad credentials")}}
+	s := newServer()
+	s.backend = backend
+	var pinentryCalls int
+	s.pinentry = func(string, string, string) (string, error) {
+		pinentryCalls++
+		return "wrong-password", nil
+	}
+	_, failedPrompt, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}, testSender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	prompt := s.prompts[failedPrompt]
+	s.mu.Unlock()
+	if err := prompt.Prompt("", testSender); err != nil {
+		t.Fatal(err)
+	}
+	waitForUnlockFlow(t, s)
+	if s.loaded || pinentryCalls != 1 || len(s.prompts) != 0 {
+		t.Fatalf("failed unlock state: loaded=%v pinentry calls=%d prompts=%d", s.loaded, pinentryCalls, len(s.prompts))
+	}
+
+	_, retryPrompt, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}, testSender)
+	if err != nil || retryPrompt == failedPrompt {
+		t.Fatalf("retry prompt = %q, %v", retryPrompt, err)
+	}
+	s.mu.Lock()
+	retry := s.prompts[retryPrompt]
+	s.mu.Unlock()
+	if err := retry.Dismiss(testSender); err != nil {
+		t.Fatal(err)
+	}
+	if pinentryCalls != 1 || backend.loadsWithCredentials != 1 || s.unlockFlow != nil {
+		t.Fatalf("dismissed retry started authentication: pinentry=%d loads=%d", pinentryCalls, backend.loadsWithCredentials)
+	}
+}
+
+func TestDismissCanCancelPINPromptWithoutServiceLock(t *testing.T) {
+	backend := &credentialTestBackend{
+		testKeyringBackend: &testKeyringBackend{},
+		needsPIN:           true,
+		loadComplete:       make(chan struct{}),
+	}
+	s := newServer()
+	s.backend = backend
+	pinRequested := make(chan struct{}, 1)
+	var flowCancel <-chan struct{}
+	releasePIN := make(chan struct{})
+	s.pinentry = func(_, _, prompt string) (string, error) {
+		if !strings.Contains(prompt, "PIN") {
+			return "test-password", nil
+		}
+		pinRequested <- struct{}{}
+		select {
+		case <-flowCancel:
+			return "", errPromptDismissed
+		case <-releasePIN:
+			return "", errors.New("test PIN prompt released")
+		}
+	}
+	_, promptPath, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}, testSender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	prompt := s.prompts[promptPath]
+	flowCancel = s.unlockFlow.cancel
+	s.mu.Unlock()
+	if err := prompt.Prompt("", testSender); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-pinRequested:
+	case <-time.After(2 * time.Second):
+		close(releasePIN)
+		t.Fatal("PIN prompt was not requested")
+	}
+
+	dismissed := make(chan *dbus.Error, 1)
+	go func() { dismissed <- prompt.Dismiss(testSender) }()
+	select {
+	case err := <-dismissed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		close(releasePIN)
+		t.Fatal("Dismiss blocked while PIN entry was active")
+	}
+	select {
+	case <-backend.loadComplete:
+	case <-time.After(2 * time.Second):
+		t.Fatal("unlock backend did not stop after Dismiss")
+	}
+	if s.loaded {
+		t.Fatal("collection unlocked after its prompt was dismissed")
+	}
+}
+
+func TestPinentryProcessAndCancellation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX test executable")
+	}
+	home := t.TempDir()
+	configDir := filepath.Join(home, ".gnupg")
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(home, "pinentry-test")
+	script := "#!/bin/sh\nprintf 'OK ready\\n'\nwhile IFS= read -r line; do\ncase \"$line\" in\nGETPIN) printf 'D test-secret\\nOK\\n' ;;\nBYE) printf 'OK\\n'; exit 0 ;;\n*) printf 'OK\\n' ;;\nesac\ndone\n"
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "gpg-agent.conf"), []byte("pinentry-program "+binary+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	s := newServer()
+	value, err := s.getPin("Title", "Description", "Password:", make(chan struct{}))
+	if err != nil || value != "test-secret" {
+		t.Fatalf("getPin = %q, %v", value, err)
+	}
+
+	blockingScript := "#!/bin/sh\nprintf 'OK ready\\n'\nwhile IFS= read -r line; do\ncase \"$line\" in\nGETPIN) exec sleep 10 ;;\nBYE) printf 'OK\\n'; exit 0 ;;\n*) printf 'OK\\n' ;;\nesac\ndone\n"
+	if err := os.WriteFile(binary, []byte(blockingScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cancel := make(chan struct{})
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		close(cancel)
+	}()
+	start := time.Now()
+	_, err = s.getPin("Title", "Description", "Password:", cancel)
+	if err == nil || time.Since(start) > 2*time.Second {
+		t.Fatalf("cancelled getPin = %v after %v", err, time.Since(start))
+	}
+}
+
 func TestCreateItemRejectsPlainSessionParameters(t *testing.T) {
 	s := newServer()
 	s.backend = &testKeyringBackend{}
@@ -96,7 +357,7 @@ func TestSecretsAreReadFromBackendAndSurviveMetadataChanges(t *testing.T) {
 	session := openTestSession(t, s)
 	s.backend = backend
 	collection := s.login
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatal(err)
 	}
 	path, _, err := collection.CreateItem(nil, Secret{Session: session, Value: []byte("first")}, false, testSender)
@@ -156,7 +417,7 @@ func TestSecretOperationsRequireLiveSession(t *testing.T) {
 	backend := &testKeyringBackend{}
 	s.backend = backend
 	session := openTestSession(t, s)
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatal(err)
 	}
 	path, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("original")}, false, testSender)
@@ -212,7 +473,7 @@ func TestSessionOwnerEnforcementAndDisconnectCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatal(err)
 	}
 	path, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("secret")}, false, testSender)
@@ -271,7 +532,7 @@ func TestLoginLifecycle(t *testing.T) {
 	if err != nil || label.Value() != "Login" {
 		t.Fatalf("initial label = %v, %v", label, err)
 	}
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatal(err)
 	}
 	if backend.exists {
@@ -306,7 +567,7 @@ func TestLoginLifecycle(t *testing.T) {
 	if _, err := (&itemObject{server: s, path: path}).GetSecret(session, testSender); err == nil {
 		t.Fatal("locked item returned its secret")
 	}
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatal(err)
 	}
 	if s.login.label != "Renamed" {
@@ -362,7 +623,7 @@ func TestSetSecretAndDeleteCollection(t *testing.T) {
 	s := newServer()
 	session := openTestSession(t, s)
 	s.backend = backend
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatal(err)
 	}
 	path, _, err := s.login.CreateItem(map[string]dbus.Variant{
@@ -393,7 +654,7 @@ func TestSetSecretAndDeleteCollection(t *testing.T) {
 	if _, err := s.login.Delete(); err == nil {
 		t.Fatal("Delete accepted a locked collection")
 	}
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatal(err)
 	}
 	secret, err := item.GetSecret(session, testSender)
@@ -439,7 +700,7 @@ func TestDeleteCollectionRemovalFailureLocksCollection(t *testing.T) {
 	s := newServer()
 	session := openTestSession(t, s)
 	s.backend = backend
-	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+	if err := unlockTestServer(s); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("value")}, false, testSender); err != nil {
@@ -470,6 +731,11 @@ func TestDBusLoginLifecycle(t *testing.T) {
 	s := newServer()
 	s.backend = &testKeyringBackend{}
 	s.conn = conn
+	var pinentryCalls int
+	s.pinentry = func(string, string, string) (string, error) {
+		pinentryCalls++
+		return "test-password", nil
+	}
 	matchOptions := []dbus.MatchOption{
 		dbus.WithMatchSender("org.freedesktop.DBus"),
 		dbus.WithMatchInterface("org.freedesktop.DBus"),
@@ -480,10 +746,23 @@ func TestDBusLoginLifecycle(t *testing.T) {
 	}
 	dbusSignals := make(chan *dbus.Signal, 32)
 	conn.Signal(dbusSignals)
+	promptMatch := []dbus.MatchOption{
+		dbus.WithMatchInterface(promptInterface),
+		dbus.WithMatchMember("Completed"),
+	}
+	if err := conn.AddMatchSignal(promptMatch...); err != nil {
+		t.Fatal(err)
+	}
+	promptSignals := make(chan *dbus.Signal, 8)
+	conn.Signal(promptSignals)
 	defer func() {
 		conn.RemoveSignal(dbusSignals)
+		conn.RemoveSignal(promptSignals)
 		if err := conn.RemoveMatchSignal(matchOptions...); err != nil {
 			t.Errorf("remove NameOwnerChanged match: %v", err)
+		}
+		if err := conn.RemoveMatchSignal(promptMatch...); err != nil {
+			t.Errorf("remove Prompt.Completed match: %v", err)
 		}
 	}()
 	for _, entry := range []struct {
@@ -496,10 +775,71 @@ func TestDBusLoginLifecycle(t *testing.T) {
 		}
 	}
 	service := conn.Object(serviceName, servicePath)
-	var unlocked []dbus.ObjectPath
-	var prompt dbus.ObjectPath
-	if err := service.Call(serviceInterface+".Unlock", 0, []dbus.ObjectPath{loginCollectionPath}).Store(&unlocked, &prompt); err != nil {
+	var cancelledUnlocked []dbus.ObjectPath
+	var cancelledPrompt dbus.ObjectPath
+	if err := service.Call(serviceInterface+".Unlock", 0, []dbus.ObjectPath{loginCollectionPath}).Store(&cancelledUnlocked, &cancelledPrompt); err != nil {
 		t.Fatal(err)
+	}
+	if cancelledPrompt == "/" || len(cancelledUnlocked) != 0 {
+		t.Fatalf("initial Unlock = %v, %q", cancelledUnlocked, cancelledPrompt)
+	}
+	if err := conn.Object(serviceName, cancelledPrompt).Call(promptInterface+".Dismiss", 0).Err; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case signal := <-promptSignals:
+		if signal.Path != cancelledPrompt || len(signal.Body) != 2 || signal.Body[0] != true {
+			t.Fatalf("dismissed Prompt.Completed = %#v", signal)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for dismissed Prompt.Completed")
+	}
+	if s.loaded || pinentryCalls != 0 {
+		t.Fatalf("dismissed prompt authenticated: loaded=%v pinentry calls=%d", s.loaded, pinentryCalls)
+	}
+	unlockLogin := func() []dbus.ObjectPath {
+		t.Helper()
+		var unlocked []dbus.ObjectPath
+		var promptPath dbus.ObjectPath
+		if err := service.Call(serviceInterface+".Unlock", 0, []dbus.ObjectPath{loginCollectionPath}).Store(&unlocked, &promptPath); err != nil {
+			t.Fatal(err)
+		}
+		if promptPath == "/" {
+			return unlocked
+		}
+		if err := conn.Object(serviceName, promptPath).Call(promptInterface+".Prompt", 0, "").Err; err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case signal := <-promptSignals:
+				if signal.Path != promptPath {
+					continue
+				}
+				if len(signal.Body) != 2 {
+					t.Fatalf("Prompt.Completed body = %#v", signal.Body)
+				}
+				dismissed, ok := signal.Body[0].(bool)
+				if !ok || dismissed {
+					t.Fatalf("Prompt.Completed dismissed = %#v", signal.Body[0])
+				}
+				result, ok := signal.Body[1].(dbus.Variant)
+				if !ok || result.Store(&unlocked) != nil {
+					t.Fatalf("Prompt.Completed result = %#v", signal.Body[1])
+				}
+				return unlocked
+			case <-deadline:
+				t.Fatal("timed out waiting for Prompt.Completed")
+			}
+		}
+	}
+	unlocked := unlockLogin()
+	if len(unlocked) != 1 || unlocked[0] != loginCollectionPath {
+		t.Fatalf("Unlock result = %v", unlocked)
+	}
+	if pinentryCalls != 1 {
+		t.Fatalf("pinentry calls = %d, want 1", pinentryCalls)
 	}
 	var output dbus.Variant
 	var session dbus.ObjectPath
@@ -512,8 +852,12 @@ func TestDBusLoginLifecycle(t *testing.T) {
 		itemInterface + ".Attributes": dbus.MakeVariant(map[string]string{"service": "example"}),
 	}
 	var path dbus.ObjectPath
-	if err := collection.Call(collectionInterface+".CreateItem", 0, properties, Secret{Session: session, Parameters: []byte{}, Value: []byte("secret"), ContentType: "text/plain"}, false).Store(&path, &prompt); err != nil {
+	var itemPrompt dbus.ObjectPath
+	if err := collection.Call(collectionInterface+".CreateItem", 0, properties, Secret{Session: session, Parameters: []byte{}, Value: []byte("secret"), ContentType: "text/plain"}, false).Store(&path, &itemPrompt); err != nil {
 		t.Fatal(err)
+	}
+	if itemPrompt != "/" {
+		t.Fatalf("CreateItem prompt = %q", itemPrompt)
 	}
 	var found, locked []dbus.ObjectPath
 	if err := service.Call(serviceInterface+".SearchItems", 0, map[string]string{"service": "example"}).Store(&found, &locked); err != nil {
@@ -596,6 +940,9 @@ func TestDBusLoginLifecycle(t *testing.T) {
 	for !disconnected {
 		select {
 		case signal := <-dbusSignals:
+			if signal.Name != "org.freedesktop.DBus.NameOwnerChanged" {
+				continue
+			}
 			seenSignals = append(seenSignals, fmt.Sprintf("%s %#v", signal.Name, signal.Body))
 			if err := s.handleNameOwnerChanged(signal); err != nil {
 				t.Fatal(err)
@@ -612,17 +959,19 @@ func TestDBusLoginLifecycle(t *testing.T) {
 	if secondarySessionExists {
 		t.Fatal("secondary client's session survived its disconnect")
 	}
-	if err := service.Call(serviceInterface+".Lock", 0, []dbus.ObjectPath{loginCollectionPath}).Store(&unlocked, &prompt); err != nil {
+	if err := service.Call(serviceInterface+".Lock", 0, []dbus.ObjectPath{loginCollectionPath}).Store(&unlocked, new(dbus.ObjectPath)); err != nil {
 		t.Fatal(err)
 	}
 	if err := conn.Object(serviceName, path).Call(itemInterface+".GetSecret", 0, session).Err; err == nil {
 		t.Fatal("locked item returned its secret")
 	}
-	if err := service.Call(serviceInterface+".Unlock", 0, []dbus.ObjectPath{loginCollectionPath}).Store(&unlocked, &prompt); err != nil {
-		t.Fatal(err)
+	unlocked = unlockLogin()
+	if len(unlocked) != 1 || unlocked[0] != loginCollectionPath {
+		t.Fatalf("Unlock after Lock result = %v", unlocked)
 	}
-	if err := collection.Call(collectionInterface+".Delete", 0).Store(&prompt); err != nil || prompt != "/" {
-		t.Fatalf("Delete collection: %v, prompt %q", err, prompt)
+	var deletePrompt dbus.ObjectPath
+	if err := collection.Call(collectionInterface+".Delete", 0).Store(&deletePrompt); err != nil || deletePrompt != "/" {
+		t.Fatalf("Delete collection: %v, prompt %q", err, deletePrompt)
 	}
 	if err := conn.Object(serviceName, path).Call(itemInterface+".GetSecret", 0, session).Err; err == nil {
 		t.Fatal("deleted item remains exported")
