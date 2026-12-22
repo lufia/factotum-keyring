@@ -62,14 +62,12 @@ type server struct {
 	nextSession int
 	nextItem    int
 	sessions    map[dbus.ObjectPath]*sessionObject
-	aliases     map[string]dbus.ObjectPath
 	login       *collectionObject
 }
 
 func newServer() *server {
 	s := &server{
 		sessions: make(map[dbus.ObjectPath]*sessionObject),
-		aliases:  map[string]dbus.ObjectPath{"default": loginCollectionPath},
 	}
 	s.login = &collectionObject{server: s, path: loginCollectionPath, label: "Login"}
 	return s
@@ -348,26 +346,17 @@ func (s *server) GetSecrets(paths []dbus.ObjectPath, session dbus.ObjectPath) (m
 }
 
 func (s *server) ReadAlias(alias string) (dbus.ObjectPath, *dbus.Error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if path, ok := s.aliases[alias]; ok {
-		return path, nil
+	if alias == "default" {
+		return loginCollectionPath, nil
 	}
 	return "/", nil
 }
 
 func (s *server) SetAlias(alias string, path dbus.ObjectPath) *dbus.Error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if path != loginCollectionPath && path != "/" {
-		return dbus.MakeFailedError(errors.New("only the login collection is supported"))
+	if alias == "default" && path == loginCollectionPath {
+		return nil
 	}
-	if path == "/" {
-		delete(s.aliases, alias)
-	} else {
-		s.aliases[alias] = path
-	}
-	return nil
+	return dbus.MakeFailedError(errors.New("only the fixed default alias is supported"))
 }
 
 func (s *server) Get(interfaceName, propertyName string) (dbus.Variant, *dbus.Error) {
@@ -400,6 +389,42 @@ type collectionObject struct {
 	label    string
 	created  uint64
 	modified uint64
+}
+
+func (c *collectionObject) Delete() (dbus.ObjectPath, *dbus.Error) {
+	s := c.server
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.loaded {
+		return "/", &dbus.Error{Name: "org.freedesktop.Secret.Error.IsLocked", Body: []any{"collection is locked"}}
+	}
+	items, err := s.listItems()
+	if err != nil {
+		return "/", dbus.MakeFailedError(err)
+	}
+	if s.exists {
+		if err := s.backend.Remove(); err != nil {
+			s.loaded = false
+			return "/", dbus.MakeFailedError(errors.Join(fmt.Errorf("remove collection: %w", err), s.backend.Apply(nil)))
+		}
+	}
+	s.exists = false
+	c.label, c.created, c.modified = "Login", 0, 0
+	if err := s.backend.Apply(nil); err != nil {
+		s.loaded = false
+		return "/", dbus.MakeFailedError(fmt.Errorf("collection removed but Factotum cleanup failed: %w", err))
+	}
+	for path := range items {
+		if s.conn != nil {
+			if err := s.conn.Export(nil, path, itemInterface); err != nil {
+				return "/", dbus.MakeFailedError(fmt.Errorf("collection removed but item unexport failed: %w", err))
+			}
+			if err := s.conn.Export(nil, path, propertiesInterface); err != nil {
+				return "/", dbus.MakeFailedError(fmt.Errorf("collection removed but item unexport failed: %w", err))
+			}
+		}
+	}
+	return "/", nil
 }
 
 func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret Secret, replace bool) (dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
@@ -577,6 +602,37 @@ func (c *collectionObject) Set(interfaceName, propertyName string, value dbus.Va
 type itemObject struct {
 	server *server
 	path   dbus.ObjectPath
+}
+
+func (i *itemObject) SetSecret(secret Secret) *dbus.Error {
+	defer clear(secret.Value)
+	if len(secret.Parameters) != 0 {
+		return dbus.MakeFailedError(errors.New("plain session parameters must be empty"))
+	}
+	if strings.ContainsAny(secret.ContentType, "\r\n") {
+		return dbus.MakeFailedError(errors.New("content type cannot contain line breaks"))
+	}
+	s := i.server
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.loaded {
+		return &dbus.Error{Name: "org.freedesktop.Secret.Error.IsLocked", Body: []any{"collection is locked"}}
+	}
+	items, err := s.listItems()
+	if err != nil {
+		return dbus.MakeFailedError(err)
+	}
+	item := items[i.path]
+	if item == nil {
+		return dbus.MakeFailedError(errors.New("item not found"))
+	}
+	item.contentType = secret.ContentType
+	item.modified = uint64(time.Now().Unix())
+	meta := collectionMetadata{label: s.login.label, created: s.login.created, modified: item.modified}
+	if err := s.save(items, i.path, secret.Value, meta, true); err != nil {
+		return dbus.MakeFailedError(err)
+	}
+	return nil
 }
 
 func (i *itemObject) GetSecret(session dbus.ObjectPath) (Secret, *dbus.Error) {
