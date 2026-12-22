@@ -61,8 +61,12 @@ type storedRecord struct {
 }
 
 type server struct {
-	conn        *dbus.Conn
-	mu          sync.Mutex
+	conn *dbus.Conn
+	mu   sync.Mutex
+	// writeMu serializes mutations while mu is released for interactive prompts.
+	writeMu     sync.Mutex
+	stop        chan struct{}
+	writeGuard  func() error
 	backend     keyringBackend
 	loaded      bool
 	exists      bool
@@ -80,6 +84,7 @@ func newServer() *server {
 	s := &server{
 		sessions: make(map[dbus.ObjectPath]*sessionObject),
 		prompts:  make(map[dbus.ObjectPath]*unlockPrompt),
+		stop:     make(chan struct{}),
 	}
 	s.login = &collectionObject{server: s, path: loginCollectionPath, label: "Login"}
 	return s
@@ -87,8 +92,28 @@ func newServer() *server {
 
 func newPersistentServer() *server {
 	s := newServer()
-	s.backend = &secstoreBackend{}
+	s.backend = &secstoreBackend{
+		requestPassword: func() ([]byte, error) {
+			value, err := s.requestWritePIN("Enter the secstore password to update the login keyring.", "Secstore password:")
+			return []byte(value), err
+		},
+		requestPIN: func() (string, error) {
+			return s.requestWritePIN("Enter the additional secstore PIN.", "Secstore PIN:")
+		},
+		beforeWrite: func() error {
+			if s.writeGuard != nil {
+				return s.writeGuard()
+			}
+			return nil
+		},
+	}
 	return s
+}
+
+func (s *server) requestWritePIN(description, prompt string) (string, error) {
+	s.mu.Unlock()
+	defer s.mu.Lock()
+	return s.getPin("Update Login Keyring", description, prompt, s.stop)
 }
 
 func pathBase(path dbus.ObjectPath) string {
@@ -276,6 +301,8 @@ func (s *server) validateSession(path dbus.ObjectPath, sender dbus.Sender) *dbus
 }
 
 func (s *server) Lock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.loaded {
@@ -506,6 +533,8 @@ type collectionObject struct {
 
 func (c *collectionObject) Delete() (dbus.ObjectPath, *dbus.Error) {
 	s := c.server
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.loaded {
@@ -574,6 +603,8 @@ func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret
 		}
 	}
 	s := c.server
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.validateSession(secret.Session, sender); err != nil {
@@ -609,6 +640,13 @@ func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret
 	if !s.exists {
 		meta.created = now
 	}
+	s.writeGuard = func() error {
+		if err := s.validateSession(secret.Session, sender); err != nil {
+			return err
+		}
+		return nil
+	}
+	defer func() { s.writeGuard = nil }()
 	if err := s.save(items, item.path, secret.Value, meta, true); err != nil {
 		return "", "/", dbus.MakeFailedError(err)
 	}
@@ -701,6 +739,8 @@ func (c *collectionObject) Set(interfaceName, propertyName string, value dbus.Va
 		return dbus.MakeFailedError(errors.New("label must be a string without line breaks"))
 	}
 	s := c.server
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	items, err := s.listItems()
@@ -732,6 +772,8 @@ func (i *itemObject) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
 		return dbus.MakeFailedError(errors.New("content type cannot contain line breaks"))
 	}
 	s := i.server
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.validateSession(secret.Session, sender); err != nil {
@@ -751,6 +793,13 @@ func (i *itemObject) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
 	item.contentType = secret.ContentType
 	item.modified = uint64(time.Now().Unix())
 	meta := collectionMetadata{label: s.login.label, created: s.login.created, modified: item.modified}
+	s.writeGuard = func() error {
+		if err := s.validateSession(secret.Session, sender); err != nil {
+			return err
+		}
+		return nil
+	}
+	defer func() { s.writeGuard = nil }()
 	if err := s.save(items, i.path, secret.Value, meta, true); err != nil {
 		return dbus.MakeFailedError(err)
 	}
@@ -782,6 +831,8 @@ func (i *itemObject) GetSecret(session dbus.ObjectPath, sender dbus.Sender) (Sec
 
 func (i *itemObject) Delete() (dbus.ObjectPath, *dbus.Error) {
 	s := i.server
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	items, err := s.listItems()
@@ -854,6 +905,8 @@ func (i *itemObject) GetAll(interfaceName string) (map[string]dbus.Variant, *dbu
 
 func (i *itemObject) Set(interfaceName, propertyName string, value dbus.Variant) *dbus.Error {
 	s := i.server
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	items, err := s.listItems()
@@ -1323,8 +1376,11 @@ func run(debug bool) error {
 	for {
 		select {
 		case <-osSignals:
+			close(s.stop)
+			s.writeMu.Lock()
 			err := s.backend.Apply(nil)
 			s.closeBackend()
+			s.writeMu.Unlock()
 			if err != nil {
 				return fmt.Errorf("clear login keys: %w", err)
 			}

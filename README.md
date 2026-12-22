@@ -49,8 +49,12 @@ pinentry program and optionally select it with `pinentry-program` in
 Authentication failures and unavailable pinentry programs leave the collection
 locked; retry by calling `Unlock` again.
 
-The authenticated secstore connection and derived file key are kept only while
-the collection is unlocked. Locking closes the connection and clears the key.
+Each secstore operation opens a connection and closes it when the operation
+finishes. Saving or deleting data asks for the password again, and for a PIN
+when required. The password and derived file key are not retained between
+operations. This reduces the time an affected plan9port secstored can leave
+its account file empty after authentication; it does not fix that server-side
+issue or eliminate the risk of concurrent authentication or server failure.
 `secstore` may specify the secstore host or address (default `secstore:5356`),
 for example `secstore=store.example`, `secstore=store.example:5356`, or
 `secstore='tcp!store.example!5356'`, and
