@@ -27,6 +27,9 @@ Factotum; locking deletes only this collection's keys from Factotum. A missing
 file is created on the first `CreateItem`, not on unlock. Before its metadata
 has been loaded, the collection label is `Login` and its timestamps are zero.
 Once loaded, collection metadata remains available while locked.
+Deleting the unlocked collection removes its secstore file and Factotum keys
+and resets it to an empty `login` collection. The `default` alias is fixed to
+`login`; other aliases and changes to `default` are not supported.
 
 The decrypted file starts with collection metadata (`label`, `ctime`, and
 `mtime`), followed by one `key` line per item. Each key has a collection ID and
@@ -57,8 +60,8 @@ the library's internal copies are outside the service's control. The `plain`
 session sends secrets unencrypted over D-Bus.
 
 While locked, item metadata is not available, so `Service.SearchItems` cannot
-report matching locked items. Interactive prompts, session validation and
-collection deletion are not yet implemented.
+report matching locked items. Interactive prompts and session validation are
+not yet implemented.
 
 Optionally build with `GOEXPERIMENT=runtimesecret go build` to use Go's
 experimental `runtime/secret` for secstore operations and Factotum secret RPC

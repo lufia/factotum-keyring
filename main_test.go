@@ -199,6 +199,124 @@ func TestCreateCollectionRejectsAdditionalCollections(t *testing.T) {
 	}
 }
 
+func TestFixedDefaultAlias(t *testing.T) {
+	s := newServer()
+	if err := s.SetAlias("default", loginCollectionPath); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		alias string
+		path  dbus.ObjectPath
+	}{{"default", "/"}, {"work", loginCollectionPath}, {"default", "/other"}} {
+		if err := s.SetAlias(test.alias, test.path); err == nil {
+			t.Fatalf("SetAlias(%q, %q) succeeded", test.alias, test.path)
+		}
+	}
+	path, err := s.ReadAlias("default")
+	if err != nil || path != loginCollectionPath {
+		t.Fatalf("default alias = %q, %v", path, err)
+	}
+	path, err = s.ReadAlias("work")
+	if err != nil || path != "/" {
+		t.Fatalf("unknown alias = %q, %v", path, err)
+	}
+}
+
+func TestSetSecretAndDeleteCollection(t *testing.T) {
+	backend := &testKeyringBackend{}
+	s := newServer()
+	s.backend = backend
+	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+		t.Fatal(err)
+	}
+	path, _, err := s.login.CreateItem(map[string]dbus.Variant{
+		itemInterface + ".Label":      dbus.MakeVariant("Account"),
+		itemInterface + ".Attributes": dbus.MakeVariant(map[string]string{"service": "example"}),
+	}, Secret{Value: []byte("old"), ContentType: "text/plain"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := &itemObject{server: s, path: path}
+	before := cloneItemRecord(backend.items[path])
+	input := []byte{0, 1, 255}
+	if err := item.SetSecret(Secret{Value: input, ContentType: "application/octet-stream"}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(input, make([]byte, len(input))) {
+		t.Fatal("SetSecret did not clear input")
+	}
+	if got := backend.items[path]; got.label != before.label || got.created != before.created || got.attributes["service"] != "example" || got.contentType != "application/octet-stream" {
+		t.Fatalf("item metadata changed unexpectedly: %+v", got)
+	}
+	if _, _, err := s.Lock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+		t.Fatal(err)
+	}
+	if err := item.SetSecret(Secret{Value: []byte("ignored")}); err == nil {
+		t.Fatal("SetSecret accepted a locked item")
+	}
+	if _, err := s.login.Delete(); err == nil {
+		t.Fatal("Delete accepted a locked collection")
+	}
+	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+		t.Fatal(err)
+	}
+	secret, err := item.GetSecret("/session")
+	if err != nil || !bytes.Equal(secret.Value, []byte{0, 1, 255}) || secret.ContentType != "application/octet-stream" {
+		t.Fatalf("secret after reload = %v, %v", secret, err)
+	}
+	clear(secret.Value)
+	if _, err := s.login.Delete(); err != nil {
+		t.Fatal(err)
+	}
+	if backend.exists || len(backend.records) != 0 || len(backend.items) != 0 || s.login.label != "Login" || s.login.created != 0 || s.login.modified != 0 {
+		t.Fatalf("collection was not reset: %+v", s.login)
+	}
+	if _, err := item.GetSecret("/session"); err == nil {
+		t.Fatal("deleted item remains accessible")
+	}
+	newPath, _, err := s.login.CreateItem(nil, Secret{Value: []byte("new")}, false)
+	if err != nil || newPath == path {
+		t.Fatalf("new item path = %q, err = %v", newPath, err)
+	}
+}
+
+func TestSetSecretRejectsParameters(t *testing.T) {
+	input := []byte("secret")
+	item := &itemObject{server: newServer()}
+	if err := item.SetSecret(Secret{Parameters: []byte{1}, Value: input}); err == nil {
+		t.Fatal("SetSecret accepted non-empty parameters")
+	}
+	if !bytes.Equal(input, make([]byte, len(input))) {
+		t.Fatal("SetSecret did not clear rejected input")
+	}
+	input = []byte("secret")
+	if err := item.SetSecret(Secret{ContentType: "text/plain\ninvalid", Value: input}); err == nil {
+		t.Fatal("SetSecret accepted a content type containing a line break")
+	}
+	if !bytes.Equal(input, make([]byte, len(input))) {
+		t.Fatal("SetSecret did not clear invalid input")
+	}
+}
+
+func TestDeleteCollectionRemovalFailureLocksCollection(t *testing.T) {
+	backend := &testKeyringBackend{}
+	s := newServer()
+	s.backend = backend
+	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.login.CreateItem(nil, Secret{Value: []byte("value")}, false); err != nil {
+		t.Fatal(err)
+	}
+	backend.removeError = errors.New("unavailable")
+	if _, err := s.login.Delete(); err == nil {
+		t.Fatal("Delete ignored secstore removal failure")
+	}
+	if s.loaded || len(backend.items) != 0 || !backend.exists {
+		t.Fatal("failed delete did not lock or preserved file disappeared")
+	}
+}
+
 func TestDBusLoginLifecycle(t *testing.T) {
 	if os.Getenv("KEYRING_DBUS_INTEGRATION_TEST") != "1" {
 		t.Skip("requires an isolated D-Bus session")
@@ -259,10 +377,28 @@ func TestDBusLoginLifecycle(t *testing.T) {
 		t.Fatalf("unexpected returned secret")
 	}
 	clear(secret.Value)
+	if err := conn.Object(serviceName, path).Call(itemInterface+".SetSecret", 0, Secret{
+		Session: session, Parameters: []byte{}, Value: []byte("updated"), ContentType: "text/plain",
+	}).Err; err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Object(serviceName, path).Call(itemInterface+".GetSecret", 0, session).Store(&secret); err != nil || string(secret.Value) != "updated" {
+		t.Fatalf("GetSecret after SetSecret: %v", err)
+	}
+	clear(secret.Value)
 	if err := service.Call(serviceInterface+".Lock", 0, []dbus.ObjectPath{loginCollectionPath}).Store(&unlocked, &prompt); err != nil {
 		t.Fatal(err)
 	}
 	if err := conn.Object(serviceName, path).Call(itemInterface+".GetSecret", 0, session).Err; err == nil {
 		t.Fatal("locked item returned its secret")
+	}
+	if err := service.Call(serviceInterface+".Unlock", 0, []dbus.ObjectPath{loginCollectionPath}).Store(&unlocked, &prompt); err != nil {
+		t.Fatal(err)
+	}
+	if err := collection.Call(collectionInterface+".Delete", 0).Store(&prompt); err != nil || prompt != "/" {
+		t.Fatalf("Delete collection: %v, prompt %q", err, prompt)
+	}
+	if err := conn.Object(serviceName, path).Call(itemInterface+".GetSecret", 0, session).Err; err == nil {
+		t.Fatal("deleted item remains exported")
 	}
 }

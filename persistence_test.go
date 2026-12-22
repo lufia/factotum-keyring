@@ -356,6 +356,9 @@ func TestPersistentServerIntegration(t *testing.T) {
 	if callErr := item.Set(itemInterface, "Label", dbus.MakeVariant("updated")); callErr != nil {
 		t.Fatalf("Set label: %v", callErr)
 	}
+	if callErr := item.SetSecret(Secret{Value: []byte{2, 3, 0xff}, ContentType: "application/octet-stream"}); callErr != nil {
+		t.Fatalf("SetSecret: %v", callErr)
+	}
 	restarted := newPersistentServer()
 	if _, _, err := restarted.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
 		t.Fatal(err)
@@ -366,34 +369,35 @@ func TestPersistentServerIntegration(t *testing.T) {
 		t.Fatalf("GetSecret after restart: %v", callErr)
 	}
 	defer clear(result.Value)
-	if !bytes.Equal(result.Value, []byte{0, 1, 0xff, '='}) {
+	if !bytes.Equal(result.Value, []byte{2, 3, 0xff}) {
 		t.Fatalf("unexpected secret after restart: %x", result.Value)
 	}
-	if _, callErr := loaded.Delete(); callErr != nil {
-		t.Fatalf("Delete: %v", callErr)
+	if _, callErr := restarted.login.Delete(); callErr != nil {
+		t.Fatalf("Delete collection: %v", callErr)
 	}
-	_, records, _, err := backend.Load()
+	_, records, exists, err := backend.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer eraseRecordSecrets(records)
-	if len(records) != 0 {
-		t.Fatalf("deleted item remains in secstore: %d", len(records))
+	if exists || len(records) != 0 {
+		t.Fatalf("deleted collection remains in secstore: exists=%v records=%d", exists, len(records))
 	}
 }
 
 type testKeyringBackend struct {
-	records    []*storedRecord
-	secrets    map[dbus.ObjectPath][]byte
-	items      map[dbus.ObjectPath]*itemRecord
-	metadata   collectionMetadata
-	exists     bool
-	saveInputs [][]byte
-	loads      int
-	applies    int
-	loadError  error
-	applyError error
-	getError   error
+	records     []*storedRecord
+	secrets     map[dbus.ObjectPath][]byte
+	items       map[dbus.ObjectPath]*itemRecord
+	metadata    collectionMetadata
+	exists      bool
+	saveInputs  [][]byte
+	loads       int
+	applies     int
+	loadError   error
+	applyError  error
+	getError    error
+	removeError error
 }
 
 func (b *testKeyringBackend) Load() (collectionMetadata, []*storedRecord, bool, error) {
@@ -419,6 +423,16 @@ func (b *testKeyringBackend) Save(metadata collectionMetadata, records []*stored
 		copy.value = append([]byte(nil), record.value...)
 		b.records = append(b.records, copy)
 	}
+	return nil
+}
+
+func (b *testKeyringBackend) Remove() error {
+	if b.removeError != nil {
+		return b.removeError
+	}
+	b.records = nil
+	b.metadata = collectionMetadata{}
+	b.exists = false
 	return nil
 }
 

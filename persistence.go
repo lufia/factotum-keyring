@@ -29,6 +29,7 @@ const (
 type keyringBackend interface {
 	Load() (collectionMetadata, []*storedRecord, bool, error)
 	Save(collectionMetadata, []*storedRecord) error
+	Remove() error
 	Apply([]*storedRecord) error
 	List() ([]*itemRecord, error)
 	GetSecret(*itemRecord) ([]byte, error)
@@ -235,6 +236,43 @@ func (secstoreBackend) Save(metadata collectionMetadata, records []*storedRecord
 		err = saveSecstore(metadata, records)
 	})
 	return err
+}
+
+func (secstoreBackend) Remove() error {
+	session, fileKey, err := openSecstore()
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+	defer secstore.EraseKey(fileKey)
+
+	files, err := session.Files()
+	if err != nil {
+		return fmt.Errorf("list secstore files before removal: %w", err)
+	}
+	found := false
+	for _, file := range files {
+		if file.Name == keyringFileName {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil
+	}
+	if err := session.Remove(keyringFileName); err != nil {
+		return fmt.Errorf("remove secstore %q: %w", keyringFileName, err)
+	}
+	files, err = session.Files()
+	if err != nil {
+		return fmt.Errorf("verify secstore %q removal: %w", keyringFileName, err)
+	}
+	for _, file := range files {
+		if file.Name == keyringFileName {
+			return fmt.Errorf("secstore %q still exists after removal", keyringFileName)
+		}
+	}
+	return nil
 }
 
 func saveSecstore(metadata collectionMetadata, records []*storedRecord) error {
