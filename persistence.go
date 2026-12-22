@@ -40,7 +40,10 @@ type collectionMetadata struct {
 	created, modified uint64
 }
 
-type secstoreBackend struct{}
+type secstoreBackend struct {
+	session *secstore.Secstore
+	fileKey []byte
+}
 
 func mountFactotum() (*client.Fsys, error) {
 	current, err := user.Current()
@@ -184,21 +187,34 @@ func nextFactotumToken(input []byte) ([]byte, []byte, error) {
 	return input[:end], nil, nil
 }
 
-func (secstoreBackend) Load() (metadata collectionMetadata, records []*storedRecord, exists bool, err error) {
-	withSecretMode(func() {
-		metadata, records, exists, err = loadSecstore()
-	})
-	return metadata, records, exists, err
+func (b *secstoreBackend) Load() (collectionMetadata, []*storedRecord, bool, error) {
+	return collectionMetadata{}, nil, false, errors.New("secstore credentials are required to unlock the collection")
 }
 
-func loadSecstore() (collectionMetadata, []*storedRecord, bool, error) {
-	session, fileKey, err := openSecstore()
+func (b *secstoreBackend) LoadWithCredentials(password []byte, promptPIN func() (string, error)) (metadata collectionMetadata, records []*storedRecord, exists bool, err error) {
+	b.close()
+	withSecretMode(func() {
+		var session *secstore.Secstore
+		var fileKey []byte
+		session, fileKey, err = openSecstoreWithCredentials(password, promptPIN)
+		if err != nil {
+			return
+		}
+		metadata, records, exists, err = loadSecstoreSession(session, fileKey)
+		if err != nil {
+			session.Close()
+			secstore.EraseKey(fileKey)
+			return
+		}
+		b.session, b.fileKey = session, fileKey
+	})
 	if err != nil {
 		return collectionMetadata{}, nil, false, err
 	}
-	defer session.Close()
-	defer secstore.EraseKey(fileKey)
+	return metadata, records, exists, nil
+}
 
+func loadSecstoreSession(session *secstore.Secstore, fileKey []byte) (collectionMetadata, []*storedRecord, bool, error) {
 	files, err := session.Files()
 	if err != nil {
 		return collectionMetadata{}, nil, false, fmt.Errorf("list secstore files: %w", err)
@@ -231,21 +247,24 @@ func loadSecstore() (collectionMetadata, []*storedRecord, bool, error) {
 	return metadata, records, true, err
 }
 
-func (secstoreBackend) Save(metadata collectionMetadata, records []*storedRecord) (err error) {
+func (b *secstoreBackend) Save(metadata collectionMetadata, records []*storedRecord) (err error) {
+	if b.session == nil {
+		return errors.New("secstore session is not open")
+	}
 	withSecretMode(func() {
-		err = saveSecstore(metadata, records)
+		err = saveSecstoreSession(metadata, records, b.session, b.fileKey)
 	})
 	return err
 }
 
-func (secstoreBackend) Remove() error {
-	session, fileKey, err := openSecstore()
-	if err != nil {
-		return err
+func (b *secstoreBackend) Remove() error {
+	if b.session == nil {
+		return errors.New("secstore session is not open")
 	}
-	defer session.Close()
-	defer secstore.EraseKey(fileKey)
+	return removeSecstoreFile(b.session)
+}
 
+func removeSecstoreFile(session *secstore.Secstore) error {
 	files, err := session.Files()
 	if err != nil {
 		return fmt.Errorf("list secstore files before removal: %w", err)
@@ -275,18 +294,12 @@ func (secstoreBackend) Remove() error {
 	return nil
 }
 
-func saveSecstore(metadata collectionMetadata, records []*storedRecord) error {
+func saveSecstoreSession(metadata collectionMetadata, records []*storedRecord, session *secstore.Secstore, fileKey []byte) error {
 	plain, err := serializeKeyring(metadata, records)
 	if err != nil {
 		return err
 	}
 	defer clear(plain)
-	session, fileKey, err := openSecstore()
-	if err != nil {
-		return err
-	}
-	defer session.Close()
-	defer secstore.EraseKey(fileKey)
 
 	encrypted, err := secstore.Encrypt(plain, fileKey)
 	if err != nil {
@@ -310,6 +323,19 @@ func saveSecstore(metadata collectionMetadata, records []*storedRecord) error {
 		return fmt.Errorf("secstore %q did not retain the written contents", keyringFileName)
 	}
 	return nil
+}
+
+func (b *secstoreBackend) Close() {
+	b.close()
+}
+
+func (b *secstoreBackend) close() {
+	if b.session != nil {
+		b.session.Close()
+		b.session = nil
+	}
+	secstore.EraseKey(b.fileKey)
+	b.fileKey = nil
 }
 
 func (secstoreBackend) Apply(records []*storedRecord) error {
@@ -346,12 +372,11 @@ func (secstoreBackend) List() ([]*itemRecord, error) {
 	return parseFactotumList(contents)
 }
 
-func openSecstore() (*secstore.Secstore, []byte, error) {
-	password := []byte(os.Getenv("SECSTORE_PASSWORD"))
+func openSecstoreWithCredentials(password []byte, promptPIN func() (string, error)) (*secstore.Secstore, []byte, error) {
+	defer secstore.EraseKey(password)
 	if len(password) == 0 {
-		return nil, nil, errors.New("SECSTORE_PASSWORD is required")
+		return nil, nil, errors.New("secstore password is empty")
 	}
-
 	username := os.Getenv("SECSTORE_USER")
 	if username == "" {
 		current, err := user.Current()
@@ -363,7 +388,6 @@ func openSecstore() (*secstore.Secstore, []byte, error) {
 		}
 	}
 	if username == "" {
-		secstore.EraseKey(password)
 		return nil, nil, errors.New("cannot determine secstore user; set SECSTORE_USER")
 	}
 
@@ -373,34 +397,32 @@ func openSecstore() (*secstore.Secstore, []byte, error) {
 	}
 	session, err := secstore.Dial("tcp", address)
 	if err != nil {
-		secstore.EraseKey(password)
 		return nil, nil, fmt.Errorf("connect to secstore at %s: %w", address, err)
 	}
 
 	passwordHash := secstore.KeyHash(password)
+	defer secstore.EraseKey(passwordHash)
 	if err := session.Auth(username, passwordHash); err != nil {
-		secstore.EraseKey(passwordHash)
-		secstore.EraseKey(password)
 		session.Close()
 		return nil, nil, fmt.Errorf("authenticate to secstore as %s: %w", username, err)
 	}
-	secstore.EraseKey(passwordHash)
 	if session.NeedPIN {
-		pin := os.Getenv("SECSTORE_PIN")
-		if pin == "" {
-			secstore.EraseKey(password)
+		if promptPIN == nil {
 			session.Close()
-			return nil, nil, errors.New("secstore requires a PIN; set SECSTORE_PIN")
+			return nil, nil, errors.New("secstore requires an additional PIN")
+		}
+		pin, err := promptPIN()
+		if err != nil {
+			session.Close()
+			return nil, nil, fmt.Errorf("request secstore PIN: %w", err)
 		}
 		if err := session.SendPIN(pin); err != nil {
-			secstore.EraseKey(password)
 			session.Close()
 			return nil, nil, fmt.Errorf("authenticate secstore PIN: %w", err)
 		}
 	}
 
 	fileKey := secstore.FileKey(password)
-	secstore.EraseKey(password)
 	return session, fileKey, nil
 }
 

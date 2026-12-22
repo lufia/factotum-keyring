@@ -41,15 +41,20 @@ is quoted text, not Base64. Session parameters are not persisted; the supported
 `plain` session uses empty parameters. Existing `keyring` files are not
 migrated.
 
-Set `SECSTORE_PASSWORD` in the daemon's environment. `SECSTORE` may specify
-the secstore address (default `secstore:5356`), and `SECSTORE_USER` may
-override the current operating-system user. If the secstore account requires
-an additional PIN, set `SECSTORE_PIN`.
+Unlocking the login collection starts a Secret Service prompt. Calling its
+`Prompt` method asks the configured pinentry program for the secstore password;
+if secstore requests an additional PIN, pinentry asks for that too. Install a
+pinentry program and optionally select it with `pinentry-program` in
+`~/.gnupg/gpg-agent.conf`. When `GPG_TTY` is set, it is passed to pinentry.
+Authentication failures and unavailable pinentry programs leave the collection
+locked; retry by calling `Unlock` again.
 
-The password is not stored in the source or retained as application state, but
-an environment variable can be visible to other processes with sufficient
-permissions. This is a temporary input mechanism until an interactive prompt
-is implemented.
+The authenticated secstore connection and derived file key are kept only while
+the collection is unlocked. Locking closes the connection and clears the key.
+`SECSTORE` may specify the secstore address (default `secstore:5356`), and
+`SECSTORE_USER` may override the current operating-system user.
+The pinentry library returns credentials as Go strings, whose memory cannot be
+reliably erased; mutable copies owned by the service are cleared promptly.
 
 The service retrieves item metadata and secret values from Factotum when needed,
 without retaining item records between requests. It clears temporary secret
@@ -62,7 +67,8 @@ session sends secrets unencrypted over D-Bus.
 While locked, item metadata is not available, so `Service.SearchItems` cannot
 report matching locked items. Sessions are bound to the D-Bus client that
 opened them; other clients cannot use or close them, and sessions are removed
-when their client disconnects. Interactive prompts are not yet implemented.
+when their client disconnects. Unlock prompts are coalesced while authentication
+is in progress.
 
 Optionally build with `GOEXPERIMENT=runtimesecret go build` to use Go's
 experimental `runtime/secret` for secstore operations and Factotum secret RPC

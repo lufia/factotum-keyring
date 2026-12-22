@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strconv"
 	"strings"
@@ -14,6 +17,7 @@ import (
 	"time"
 
 	dbus "github.com/godbus/dbus/v5"
+	"github.com/twpayne/go-pinentry"
 )
 
 const (
@@ -23,6 +27,7 @@ const (
 	collectionInterface    = "org.freedesktop.Secret.Collection"
 	itemInterface          = "org.freedesktop.Secret.Item"
 	sessionInterface       = "org.freedesktop.Secret.Session"
+	promptInterface        = "org.freedesktop.Secret.Prompt"
 	propertiesInterface    = "org.freedesktop.DBus.Properties"
 	loginCollectionPath    = dbus.ObjectPath("/org/freedesktop/secrets/collection/login")
 	defaultAliasPath       = dbus.ObjectPath("/org/freedesktop/secrets/aliases/default")
@@ -30,6 +35,8 @@ const (
 	legacyServicePath      = dbus.ObjectPath("/org/lufia/factotum")
 	legacyServiceInterface = "org.lufia.factotum.Keyring"
 )
+
+var errPromptDismissed = errors.New("prompt dismissed")
 
 type Secret struct {
 	Session     dbus.ObjectPath
@@ -61,13 +68,18 @@ type server struct {
 	exists      bool
 	nextSession int
 	nextItem    int
+	nextPrompt  int
 	sessions    map[dbus.ObjectPath]*sessionObject
+	prompts     map[dbus.ObjectPath]*unlockPrompt
+	unlockFlow  *unlockFlow
+	pinentry    func(title, description, prompt string) (string, error)
 	login       *collectionObject
 }
 
 func newServer() *server {
 	s := &server{
 		sessions: make(map[dbus.ObjectPath]*sessionObject),
+		prompts:  make(map[dbus.ObjectPath]*unlockPrompt),
 	}
 	s.login = &collectionObject{server: s, path: loginCollectionPath, label: "Login"}
 	return s
@@ -75,7 +87,7 @@ func newServer() *server {
 
 func newPersistentServer() *server {
 	s := newServer()
-	s.backend = secstoreBackend{}
+	s.backend = &secstoreBackend{}
 	return s
 }
 
@@ -94,13 +106,34 @@ func eraseRecordSecrets(records []*storedRecord) {
 }
 
 func (s *server) unlock() error {
+	return s.unlockWithCredentials(nil, nil)
+}
+
+func (s *server) unlockWithCredentials(password []byte, promptPIN func() (string, error)) error {
 	if s.loaded {
 		return nil
 	}
-	metadata, records, exists, err := s.backend.Load()
+	var metadata collectionMetadata
+	var records []*storedRecord
+	var exists bool
+	var err error
+	if backend, ok := s.backend.(interface {
+		LoadWithCredentials([]byte, func() (string, error)) (collectionMetadata, []*storedRecord, bool, error)
+	}); ok {
+		metadata, records, exists, err = backend.LoadWithCredentials(password, promptPIN)
+	} else {
+		metadata, records, exists, err = s.backend.Load()
+	}
 	if err != nil {
+		s.closeBackend()
 		return fmt.Errorf("load login collection: %w", err)
 	}
+	loaded := false
+	defer func() {
+		if !loaded {
+			s.closeBackend()
+		}
+	}()
 	defer eraseRecordSecrets(records)
 	seen := make(map[dbus.ObjectPath]bool, len(records))
 	next := 0
@@ -136,6 +169,7 @@ func (s *server) unlock() error {
 		s.login.label, s.login.created, s.login.modified = metadata.label, metadata.created, metadata.modified
 	}
 	s.exists, s.nextItem, s.loaded = exists, next, true
+	loaded = true
 	return nil
 }
 
@@ -188,17 +222,27 @@ func (s *server) save(items map[dbus.ObjectPath]*itemRecord, changed dbus.Object
 	}
 	if err := s.backend.Save(metadata, records); err != nil {
 		s.loaded = false
-		return errors.Join(fmt.Errorf("save collection: %w", err), s.backend.Apply(nil))
+		applyErr := s.backend.Apply(nil)
+		s.closeBackend()
+		return errors.Join(fmt.Errorf("save collection: %w", err), applyErr)
 	}
 	s.exists = true
 	s.login.label, s.login.created, s.login.modified = metadata.label, metadata.created, metadata.modified
 	if updateKeys {
 		if err := s.backend.Apply(records); err != nil {
 			s.loaded = false
-			return errors.Join(fmt.Errorf("collection saved but Factotum update failed: %w", err), s.backend.Apply(nil))
+			cleanupErr := s.backend.Apply(nil)
+			s.closeBackend()
+			return errors.Join(fmt.Errorf("collection saved but Factotum update failed: %w", err), cleanupErr)
 		}
 	}
 	return nil
+}
+
+func (s *server) closeBackend() {
+	if backend, ok := s.backend.(interface{ Close() }); ok {
+		backend.Close()
+	}
 }
 
 func (s *server) OpenSession(algorithm string, input dbus.Variant, sender dbus.Sender) (dbus.Variant, dbus.ObjectPath, *dbus.Error) {
@@ -236,15 +280,23 @@ func (s *server) Lock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPa
 	defer s.mu.Unlock()
 	if !s.loaded {
 		result := []dbus.ObjectPath{}
+		shouldCancelPrompt := false
 		for _, path := range paths {
 			if path == loginCollectionPath || path == defaultAliasPath {
 				result = append(result, path)
 			}
+			if strings.HasPrefix(string(path), string(loginCollectionPath)+"/") {
+				shouldCancelPrompt = true
+			}
+		}
+		if shouldCancelPrompt {
+			s.cancelUnlockFlowLocked()
 		}
 		if len(result) != 0 {
 			if err := s.backend.Apply(nil); err != nil {
 				return nil, "/", dbus.MakeFailedError(fmt.Errorf("remove Factotum keys: %w", err))
 			}
+			s.closeBackend()
 		}
 		return result, "/", nil
 	}
@@ -259,16 +311,19 @@ func (s *server) Lock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPa
 		}
 	}
 	if len(result) != 0 {
+		s.cancelUnlockFlowLocked()
 		if err := s.backend.Apply(nil); err != nil {
 			s.loaded = false
+			s.closeBackend()
 			return nil, "/", dbus.MakeFailedError(fmt.Errorf("remove Factotum keys: %w", err))
 		}
 		s.loaded = false
+		s.closeBackend()
 	}
 	return result, "/", nil
 }
 
-func (s *server) Unlock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
+func (s *server) Unlock(paths []dbus.ObjectPath, sender dbus.Sender) ([]dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	shouldUnlock := false
@@ -282,19 +337,62 @@ func (s *server) Unlock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.Object
 	if !shouldUnlock {
 		return result, "/", nil
 	}
-	if err := s.unlock(); err != nil {
-		return nil, "/", dbus.MakeFailedError(err)
+	if s.loaded {
+		items, err := s.listItems()
+		if err != nil {
+			return nil, "/", dbus.MakeFailedError(err)
+		}
+		return matchingUnlockPaths(paths, items), "/", nil
 	}
-	items, err := s.listItems()
-	if err != nil {
-		return nil, "/", dbus.MakeFailedError(err)
+	if s.unlockFlow == nil {
+		s.unlockFlow = &unlockFlow{prompts: make(map[dbus.ObjectPath]*unlockPrompt), cancel: make(chan struct{})}
 	}
+	for _, prompt := range s.unlockFlow.prompts {
+		if prompt.owner == string(sender) {
+			prompt.paths = appendUniquePaths(prompt.paths, paths)
+			return result, prompt.path, nil
+		}
+	}
+	path := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/secrets/prompt/%d", s.nextPrompt))
+	s.nextPrompt++
+	prompt := &unlockPrompt{server: s, flow: s.unlockFlow, path: path, owner: string(sender), paths: append([]dbus.ObjectPath(nil), paths...)}
+	if s.conn != nil {
+		if err := s.conn.Export(prompt, path, promptInterface); err != nil {
+			if len(s.unlockFlow.prompts) == 0 {
+				s.unlockFlow = nil
+			}
+			return nil, "/", dbus.MakeFailedError(err)
+		}
+	}
+	s.prompts[path] = prompt
+	s.unlockFlow.prompts[path] = prompt
+	return result, path, nil
+}
+
+func appendUniquePaths(destination, paths []dbus.ObjectPath) []dbus.ObjectPath {
+	for _, path := range paths {
+		found := false
+		for _, existing := range destination {
+			if existing == path {
+				found = true
+				break
+			}
+		}
+		if !found {
+			destination = append(destination, path)
+		}
+	}
+	return destination
+}
+
+func matchingUnlockPaths(paths []dbus.ObjectPath, items map[dbus.ObjectPath]*itemRecord) []dbus.ObjectPath {
+	result := []dbus.ObjectPath{}
 	for _, path := range paths {
 		if path == loginCollectionPath || path == defaultAliasPath || items[path] != nil {
 			result = append(result, path)
 		}
 	}
-	return result, "/", nil
+	return result
 }
 
 func (s *server) CreateCollection(properties map[string]dbus.Variant, alias string) (dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
@@ -420,13 +518,16 @@ func (c *collectionObject) Delete() (dbus.ObjectPath, *dbus.Error) {
 	if s.exists {
 		if err := s.backend.Remove(); err != nil {
 			s.loaded = false
-			return "/", dbus.MakeFailedError(errors.Join(fmt.Errorf("remove collection: %w", err), s.backend.Apply(nil)))
+			cleanupErr := s.backend.Apply(nil)
+			s.closeBackend()
+			return "/", dbus.MakeFailedError(errors.Join(fmt.Errorf("remove collection: %w", err), cleanupErr))
 		}
 	}
 	s.exists = false
 	c.label, c.created, c.modified = "Login", 0, 0
 	if err := s.backend.Apply(nil); err != nil {
 		s.loaded = false
+		s.closeBackend()
 		return "/", dbus.MakeFailedError(fmt.Errorf("collection removed but Factotum cleanup failed: %w", err))
 	}
 	for path := range items {
@@ -793,6 +894,274 @@ type sessionObject struct {
 	owner  string
 }
 
+type unlockFlow struct {
+	prompts map[dbus.ObjectPath]*unlockPrompt
+	cancel  chan struct{}
+	started bool
+}
+
+type unlockPrompt struct {
+	server *server
+	flow   *unlockFlow
+	path   dbus.ObjectPath
+	owner  string
+	paths  []dbus.ObjectPath
+	done   bool
+}
+
+func (prompt *unlockPrompt) Prompt(_ string, sender dbus.Sender) *dbus.Error {
+	s := prompt.server
+	s.mu.Lock()
+	current := s.prompts[prompt.path]
+	if current != prompt || prompt.done || prompt.owner != string(sender) {
+		s.mu.Unlock()
+		return &dbus.Error{Name: "org.freedesktop.Secret.Error.NoSession", Body: []any{"prompt does not exist"}}
+	}
+	if !prompt.flow.started {
+		prompt.flow.started = true
+		go s.runUnlockFlow(prompt.flow)
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (prompt *unlockPrompt) Dismiss(sender dbus.Sender) *dbus.Error {
+	s := prompt.server
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := s.prompts[prompt.path]
+	if current != prompt || prompt.done || prompt.owner != string(sender) {
+		return &dbus.Error{Name: "org.freedesktop.Secret.Error.NoSession", Body: []any{"prompt does not exist"}}
+	}
+	prompt.done = true
+	delete(s.prompts, prompt.path)
+	delete(prompt.flow.prompts, prompt.path)
+	s.emitPromptCompleted(prompt, true, []dbus.ObjectPath{})
+	s.unexportPrompt(prompt.path)
+	if len(prompt.flow.prompts) == 0 {
+		close(prompt.flow.cancel)
+		if s.unlockFlow == prompt.flow {
+			s.unlockFlow = nil
+		}
+	}
+	return nil
+}
+
+func (s *server) getPin(title, description, prompt string, cancel <-chan struct{}) (string, error) {
+	if s.pinentry != nil {
+		return s.pinentry(title, description, prompt)
+	}
+	process := &cancellablePinentryProcess{}
+	cancelWatchDone := make(chan struct{})
+	go func() {
+		select {
+		case <-cancel:
+			process.Kill()
+		case <-cancelWatchDone:
+		}
+	}()
+	client, err := pinentry.NewClient(
+		pinentry.WithBinaryNameFromGnuPGAgentConf(),
+		pinentry.WithGPGTTY(),
+		pinentry.WithTitle(title),
+		pinentry.WithDesc(description),
+		pinentry.WithPrompt(prompt),
+		pinentry.WithProcess(process),
+	)
+	if err != nil {
+		close(cancelWatchDone)
+		return "", fmt.Errorf("start pinentry: %w", err)
+	}
+	value, _, getErr := client.GetPIN()
+	close(cancelWatchDone)
+	closeErr := client.Close()
+	if err := errors.Join(getErr, closeErr); err != nil {
+		return "", err
+	}
+	return value, nil
+}
+
+type cancellablePinentryProcess struct {
+	mu        sync.Mutex
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	stdout    *bufio.Reader
+	cancelled bool
+}
+
+func (p *cancellablePinentryProcess) Start(name string, args []string) error {
+	cmd := exec.Command(name, args...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdoutPipe.Close()
+		return err
+	}
+	p.mu.Lock()
+	p.cmd, p.stdin, p.stdout = cmd, stdin, bufio.NewReader(stdoutPipe)
+	cancelled := p.cancelled
+	p.mu.Unlock()
+	if cancelled {
+		_ = cmd.Process.Kill()
+	}
+	return nil
+}
+
+func (p *cancellablePinentryProcess) Write(data []byte) (int, error) {
+	p.mu.Lock()
+	stdin := p.stdin
+	p.mu.Unlock()
+	if stdin == nil {
+		return 0, errors.New("pinentry process has not started")
+	}
+	return stdin.Write(data)
+}
+
+func (p *cancellablePinentryProcess) ReadLine() ([]byte, bool, error) {
+	p.mu.Lock()
+	stdout := p.stdout
+	p.mu.Unlock()
+	if stdout == nil {
+		return nil, false, errors.New("pinentry process has not started")
+	}
+	return stdout.ReadLine()
+}
+
+func (p *cancellablePinentryProcess) Kill() {
+	p.mu.Lock()
+	p.cancelled = true
+	cmd := p.cmd
+	p.mu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
+func (p *cancellablePinentryProcess) Close() error {
+	p.mu.Lock()
+	stdin, cmd := p.stdin, p.cmd
+	p.mu.Unlock()
+	if stdin == nil || cmd == nil {
+		return nil
+	}
+	closeErr := stdin.Close()
+	waitErr := cmd.Wait()
+	return errors.Join(closeErr, waitErr)
+}
+
+func (s *server) runUnlockFlow(flow *unlockFlow) {
+	password, err := s.getPin("Unlock Login Keyring", "Enter the secstore password for the login keyring.", "Secstore password:", flow.cancel)
+	var passwordBytes []byte
+	if err == nil {
+		passwordBytes = []byte(password)
+		password = ""
+	}
+	promptPIN := func() (string, error) {
+		select {
+		case <-flow.cancel:
+			return "", errPromptDismissed
+		default:
+		}
+		s.mu.Unlock()
+		pin, pinErr := s.getPin("Unlock Login Keyring", "Enter the additional secstore PIN.", "Secstore PIN:", flow.cancel)
+		s.mu.Lock()
+		if s.unlockFlow != flow || len(flow.prompts) == 0 {
+			return "", errPromptDismissed
+		}
+		return pin, pinErr
+	}
+	if err == nil {
+		select {
+		case <-flow.cancel:
+			err = errPromptDismissed
+		default:
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unlockFlow != flow || len(flow.prompts) == 0 {
+		clear(passwordBytes)
+		return
+	}
+	if err == nil {
+		err = s.unlockWithCredentials(passwordBytes, promptPIN)
+	}
+	clear(passwordBytes)
+	dismissed := errors.Is(err, errPromptDismissed) || pinentry.IsCancelled(err)
+	if err != nil && !dismissed {
+		log.Printf("unlock login collection: %v", err)
+	}
+	s.finishUnlockFlowLocked(flow, dismissed)
+}
+
+func (s *server) finishUnlockFlowLocked(flow *unlockFlow, dismissed bool) {
+	if s.unlockFlow != flow {
+		return
+	}
+	var items map[dbus.ObjectPath]*itemRecord
+	if !dismissed && s.loaded {
+		var err error
+		items, err = s.listItems()
+		if err != nil {
+			log.Printf("list unlocked login items: %v", err)
+		}
+	}
+	for path, prompt := range flow.prompts {
+		prompt.done = true
+		delete(s.prompts, path)
+		result := []dbus.ObjectPath{}
+		if items != nil {
+			result = matchingUnlockPaths(prompt.paths, items)
+		}
+		s.emitPromptCompleted(prompt, dismissed, result)
+		s.unexportPrompt(path)
+	}
+	flow.prompts = nil
+	s.unlockFlow = nil
+}
+
+func (s *server) emitPromptCompleted(prompt *unlockPrompt, dismissed bool, result []dbus.ObjectPath) {
+	if s.conn == nil {
+		return
+	}
+	if err := s.conn.Emit(prompt.path, promptInterface+".Completed", dismissed, dbus.MakeVariant(result)); err != nil {
+		log.Printf("emit prompt completion: %v", err)
+	}
+}
+
+func (s *server) unexportPrompt(path dbus.ObjectPath) {
+	if s.conn != nil {
+		if err := s.conn.Export(nil, path, promptInterface); err != nil {
+			log.Printf("unexport prompt %s: %v", path, err)
+		}
+	}
+}
+
+func (s *server) cancelUnlockFlowLocked() {
+	flow := s.unlockFlow
+	if flow == nil {
+		return
+	}
+	close(flow.cancel)
+	for path, prompt := range flow.prompts {
+		prompt.done = true
+		delete(s.prompts, path)
+		s.emitPromptCompleted(prompt, true, []dbus.ObjectPath{})
+		s.unexportPrompt(path)
+	}
+	flow.prompts = nil
+	s.unlockFlow = nil
+}
+
 func (s *server) unexportSession(path dbus.ObjectPath) error {
 	if s.conn == nil {
 		return nil
@@ -848,6 +1217,21 @@ func (s *server) handleNameOwnerChanged(signal *dbus.Signal) error {
 		delete(s.sessions, path)
 		if err := s.unexportSession(path); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	if flow := s.unlockFlow; flow != nil {
+		for path, prompt := range flow.prompts {
+			if prompt.owner != name {
+				continue
+			}
+			prompt.done = true
+			delete(flow.prompts, path)
+			delete(s.prompts, path)
+			s.unexportPrompt(path)
+		}
+		if len(flow.prompts) == 0 {
+			close(flow.cancel)
+			s.unlockFlow = nil
 		}
 	}
 	return errors.Join(errs...)
@@ -939,7 +1323,9 @@ func run(debug bool) error {
 	for {
 		select {
 		case <-osSignals:
-			if err := s.backend.Apply(nil); err != nil {
+			err := s.backend.Apply(nil)
+			s.closeBackend()
+			if err != nil {
 				return fmt.Errorf("clear login keys: %w", err)
 			}
 			return nil
