@@ -51,7 +51,9 @@ locked; retry by calling `Unlock` again.
 
 The authenticated secstore connection and derived file key are kept only while
 the collection is unlocked. Locking closes the connection and clears the key.
-`SECSTORE` may specify the secstore address (default `secstore:5356`), and
+`secstore` may specify the secstore host or address (default `secstore:5356`),
+for example `secstore=store.example`, `secstore=store.example:5356`, or
+`secstore='tcp!store.example!5356'`, and
 `SECSTORE_USER` may override the current operating-system user.
 The pinentry library returns credentials as Go strings, whose memory cannot be
 reliably erased; mutable copies owned by the service are cleared promptly.

@@ -391,9 +391,9 @@ func openSecstoreWithCredentials(password []byte, promptPIN func() (string, erro
 		return nil, nil, errors.New("cannot determine secstore user; set SECSTORE_USER")
 	}
 
-	address := os.Getenv("SECSTORE")
-	if address == "" {
-		address = net.JoinHostPort("secstore", secstore.Port)
+	address, err := secstoreAddress(os.Getenv("secstore"))
+	if err != nil {
+		return nil, nil, err
 	}
 	session, err := secstore.Dial("tcp", address)
 	if err != nil {
@@ -424,6 +424,33 @@ func openSecstoreWithCredentials(password []byte, promptPIN func() (string, erro
 
 	fileKey := secstore.FileKey(password)
 	return session, fileKey, nil
+}
+
+func secstoreAddress(address string) (string, error) {
+	if address == "" {
+		address = "secstore"
+	}
+	if strings.Contains(address, "!") {
+		parts := strings.Split(address, "!")
+		if len(parts) < 2 || len(parts) > 3 || parts[0] != "tcp" || parts[1] == "" {
+			return "", fmt.Errorf("invalid secstore address %q", address)
+		}
+		port := secstore.Port
+		if len(parts) == 3 {
+			if parts[2] == "" {
+				return "", fmt.Errorf("invalid secstore address %q", address)
+			}
+			port = parts[2]
+		}
+		return net.JoinHostPort(parts[1], port), nil
+	}
+	if _, _, err := net.SplitHostPort(address); err == nil {
+		return address, nil
+	}
+	if !strings.Contains(address, ":") || net.ParseIP(address) != nil {
+		return net.JoinHostPort(address, secstore.Port), nil
+	}
+	return "", fmt.Errorf("invalid secstore address %q", address)
 }
 
 func applyFactotumRecords(records []*storedRecord) error {
