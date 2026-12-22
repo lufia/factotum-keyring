@@ -203,7 +203,10 @@ func (s *server) save(items map[dbus.ObjectPath]*itemRecord, changed dbus.Object
 
 func (s *server) OpenSession(algorithm string, input dbus.Variant) (dbus.Variant, dbus.ObjectPath, *dbus.Error) {
 	if algorithm != "plain" {
-		return dbus.MakeVariant(""), "", dbus.MakeFailedError(fmt.Errorf("unsupported session algorithm %q", algorithm))
+		return dbus.MakeVariant(""), "", &dbus.Error{Name: "org.freedesktop.DBus.Error.NotSupported", Body: []any{fmt.Sprintf("unsupported session algorithm %q", algorithm)}}
+	}
+	if value, ok := input.Value().(string); !ok || value != "" {
+		return dbus.MakeVariant(""), "", &dbus.Error{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{"plain session input must be an empty string"}}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -217,6 +220,14 @@ func (s *server) OpenSession(algorithm string, input dbus.Variant) (dbus.Variant
 	}
 	s.sessions[path] = session
 	return dbus.MakeVariant(""), path, nil
+}
+
+// validateSession is called while holding s.mu.
+func (s *server) validateSession(path dbus.ObjectPath) *dbus.Error {
+	if _, ok := s.sessions[path]; !ok {
+		return &dbus.Error{Name: "org.freedesktop.Secret.Error.NoSession", Body: []any{"session does not exist"}}
+	}
+	return nil
 }
 
 func (s *server) Lock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
@@ -319,6 +330,9 @@ func (s *server) SearchItems(attributes map[string]string) ([]dbus.ObjectPath, [
 func (s *server) GetSecrets(paths []dbus.ObjectPath, session dbus.ObjectPath) (map[dbus.ObjectPath]Secret, *dbus.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.validateSession(session); err != nil {
+		return nil, err
+	}
 	items, err := s.listItems()
 	if err != nil {
 		return nil, dbus.MakeFailedError(err)
@@ -460,6 +474,9 @@ func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret
 	s := c.server
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.validateSession(secret.Session); err != nil {
+		return "", "/", err
+	}
 	items, err := s.listItems()
 	if err != nil {
 		return "", "/", dbus.MakeFailedError(err)
@@ -615,6 +632,9 @@ func (i *itemObject) SetSecret(secret Secret) *dbus.Error {
 	s := i.server
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.validateSession(secret.Session); err != nil {
+		return err
+	}
 	if !s.loaded {
 		return &dbus.Error{Name: "org.freedesktop.Secret.Error.IsLocked", Body: []any{"collection is locked"}}
 	}
@@ -639,6 +659,9 @@ func (i *itemObject) GetSecret(session dbus.ObjectPath) (Secret, *dbus.Error) {
 	s := i.server
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.validateSession(session); err != nil {
+		return Secret{}, err
+	}
 	items, err := s.listItems()
 	if err != nil {
 		return Secret{}, dbus.MakeFailedError(err)
@@ -771,7 +794,18 @@ type sessionObject struct {
 func (s *sessionObject) Close() *dbus.Error {
 	s.server.mu.Lock()
 	defer s.server.mu.Unlock()
+	if err := s.server.validateSession(s.path); err != nil {
+		return err
+	}
 	delete(s.server.sessions, s.path)
+	if s.server.conn != nil {
+		if err := s.server.conn.Export(nil, s.path, sessionInterface); err != nil {
+			return dbus.MakeFailedError(err)
+		}
+		if err := s.server.conn.Export(nil, s.path, propertiesInterface); err != nil {
+			return dbus.MakeFailedError(err)
+		}
+	}
 	return nil
 }
 

@@ -338,6 +338,7 @@ func TestPersistentServerIntegration(t *testing.T) {
 		}
 	}()
 	s := newPersistentServer()
+	session := openTestSession(t, s)
 	collection := s.login
 	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
 		t.Fatal(err)
@@ -345,7 +346,7 @@ func TestPersistentServerIntegration(t *testing.T) {
 	input := []byte{0, 1, 0xff, '='}
 	path, _, callErr := collection.CreateItem(
 		map[string]dbus.Variant{itemInterface + ".Attributes": dbus.MakeVariant(map[string]string{"service": "integration"})},
-		Secret{Value: input, ContentType: "application/octet-stream"}, false)
+		Secret{Session: session, Value: input, ContentType: "application/octet-stream"}, false)
 	if callErr != nil {
 		t.Fatalf("CreateItem: %v", callErr)
 	}
@@ -356,15 +357,16 @@ func TestPersistentServerIntegration(t *testing.T) {
 	if callErr := item.Set(itemInterface, "Label", dbus.MakeVariant("updated")); callErr != nil {
 		t.Fatalf("Set label: %v", callErr)
 	}
-	if callErr := item.SetSecret(Secret{Value: []byte{2, 3, 0xff}, ContentType: "application/octet-stream"}); callErr != nil {
+	if callErr := item.SetSecret(Secret{Session: session, Value: []byte{2, 3, 0xff}, ContentType: "application/octet-stream"}); callErr != nil {
 		t.Fatalf("SetSecret: %v", callErr)
 	}
 	restarted := newPersistentServer()
+	restartedSession := openTestSession(t, restarted)
 	if _, _, err := restarted.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
 		t.Fatal(err)
 	}
 	loaded := &itemObject{server: restarted, path: path}
-	result, callErr := loaded.GetSecret("/org/freedesktop/secrets/session/0")
+	result, callErr := loaded.GetSecret(restartedSession)
 	if callErr != nil {
 		t.Fatalf("GetSecret after restart: %v", callErr)
 	}
@@ -549,6 +551,7 @@ func TestUnlockValidatesRecordsBeforeApplying(t *testing.T) {
 func TestCreateItemKeepsPersistedItemWhenFactotumApplyFails(t *testing.T) {
 	backend := &testKeyringBackend{}
 	s := newServer()
+	session := openTestSession(t, s)
 	s.backend = backend
 	collection := s.login
 	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
@@ -557,7 +560,7 @@ func TestCreateItemKeepsPersistedItemWhenFactotumApplyFails(t *testing.T) {
 	backend.applyError = errors.New("factotum unavailable")
 	if _, _, err := collection.CreateItem(
 		map[string]dbus.Variant{itemInterface + ".Label": dbus.MakeVariant("Example")},
-		Secret{Value: []byte("secret")},
+		Secret{Session: session, Value: []byte("secret")},
 		false,
 	); err == nil {
 		t.Fatal("CreateItem succeeded when applying Factotum keys failed")
@@ -574,7 +577,7 @@ func TestCreateItemKeepsPersistedItemWhenFactotumApplyFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := &itemObject{server: s, path: path}
-	secret, getErr := item.GetSecret("/org/freedesktop/secrets/session/0")
+	secret, getErr := item.GetSecret(session)
 	if getErr != nil || string(secret.Value) != "secret" {
 		t.Fatalf("GetSecret after resynchronization = %q, %v", secret.Value, getErr)
 	}
