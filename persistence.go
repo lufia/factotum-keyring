@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/user"
@@ -19,17 +20,23 @@ import (
 )
 
 const (
-	keyringFileName      = "keyring"
+	keyringFileName      = "keyring.login"
 	keyringService       = "keyring"
 	maxFactotumRPC       = 2048
 	maxFactotumKeyFields = 256
 )
 
 type keyringBackend interface {
-	Load() ([]*storedRecord, error)
-	Save([]*storedRecord) error
+	Load() (collectionMetadata, []*storedRecord, bool, error)
+	Save(collectionMetadata, []*storedRecord) error
 	Apply([]*storedRecord) error
+	List() ([]*itemRecord, error)
 	GetSecret(*itemRecord) ([]byte, error)
+}
+
+type collectionMetadata struct {
+	label             string
+	created, modified uint64
 }
 
 type secstoreBackend struct{}
@@ -176,24 +183,24 @@ func nextFactotumToken(input []byte) ([]byte, []byte, error) {
 	return input[:end], nil, nil
 }
 
-func (secstoreBackend) Load() (records []*storedRecord, err error) {
+func (secstoreBackend) Load() (metadata collectionMetadata, records []*storedRecord, exists bool, err error) {
 	withSecretMode(func() {
-		records, err = loadSecstore()
+		metadata, records, exists, err = loadSecstore()
 	})
-	return records, err
+	return metadata, records, exists, err
 }
 
-func loadSecstore() ([]*storedRecord, error) {
+func loadSecstore() (collectionMetadata, []*storedRecord, bool, error) {
 	session, fileKey, err := openSecstore()
 	if err != nil {
-		return nil, err
+		return collectionMetadata{}, nil, false, err
 	}
 	defer session.Close()
 	defer secstore.EraseKey(fileKey)
 
 	files, err := session.Files()
 	if err != nil {
-		return nil, fmt.Errorf("list secstore files: %w", err)
+		return collectionMetadata{}, nil, false, fmt.Errorf("list secstore files: %w", err)
 	}
 	found := false
 	for _, file := range files {
@@ -203,33 +210,35 @@ func loadSecstore() ([]*storedRecord, error) {
 		}
 	}
 	if !found {
-		return []*storedRecord{}, nil
+		return collectionMetadata{}, []*storedRecord{}, false, nil
 	}
 
 	encrypted, err := session.GetFile(keyringFileName, 0)
 	if err != nil {
-		return nil, fmt.Errorf("read secstore %q: %w", keyringFileName, err)
+		return collectionMetadata{}, nil, true, fmt.Errorf("read secstore %q: %w", keyringFileName, err)
 	}
 	defer clear(encrypted)
 	if len(encrypted) < 32 {
-		return nil, fmt.Errorf("secstore %q is too short to be a valid encrypted file", keyringFileName)
+		return collectionMetadata{}, nil, true, fmt.Errorf("secstore %q is too short to be a valid encrypted file", keyringFileName)
 	}
 	plain, err := secstore.Decrypt(encrypted, fileKey)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt secstore %q: %w", keyringFileName, err)
+		return collectionMetadata{}, nil, true, fmt.Errorf("decrypt secstore %q: %w", keyringFileName, err)
 	}
-	return parseKeyring(plain)
+	defer clear(plain)
+	metadata, records, err := parseKeyring(plain)
+	return metadata, records, true, err
 }
 
-func (secstoreBackend) Save(records []*storedRecord) (err error) {
+func (secstoreBackend) Save(metadata collectionMetadata, records []*storedRecord) (err error) {
 	withSecretMode(func() {
-		err = saveSecstore(records)
+		err = saveSecstore(metadata, records)
 	})
 	return err
 }
 
-func saveSecstore(records []*storedRecord) error {
-	plain, err := serializeKeyring(records)
+func saveSecstore(metadata collectionMetadata, records []*storedRecord) error {
+	plain, err := serializeKeyring(metadata, records)
 	if err != nil {
 		return err
 	}
@@ -258,6 +267,7 @@ func saveSecstore(records []*storedRecord) error {
 	if err != nil {
 		return fmt.Errorf("decrypt secstore %q after write: %w", keyringFileName, err)
 	}
+	defer clear(verified)
 	if !bytes.Equal(verified, plain) {
 		return fmt.Errorf("secstore %q did not retain the written contents", keyringFileName)
 	}
@@ -266,6 +276,36 @@ func saveSecstore(records []*storedRecord) error {
 
 func (secstoreBackend) Apply(records []*storedRecord) error {
 	return applyFactotumRecords(records)
+}
+
+func (secstoreBackend) List() ([]*itemRecord, error) {
+	filesystem, err := mountFactotum()
+	if err != nil {
+		return nil, fmt.Errorf("connect to factotum 9P service: %w", err)
+	}
+	defer filesystem.Close()
+
+	control, err := filesystem.Open("ctl", plan9.OREAD)
+	if err != nil {
+		return nil, fmt.Errorf("open factotum ctl: %w", err)
+	}
+	defer control.Close()
+
+	var contents []byte
+	buffer := make([]byte, 8192)
+	for {
+		n, readErr := control.Read(buffer)
+		contents = append(contents, buffer[:n]...)
+		if readErr != nil && readErr != io.EOF {
+			clear(contents)
+			return nil, fmt.Errorf("read factotum ctl: %w", readErr)
+		}
+		if n == 0 || readErr == io.EOF {
+			break
+		}
+	}
+	defer clear(contents)
+	return parseFactotumList(contents)
 }
 
 func openSecstore() (*secstore.Secstore, []byte, error) {
@@ -350,7 +390,7 @@ func applyFactotumRecords(records []*storedRecord) error {
 	}
 	defer control.Close()
 
-	err = writeFactotumControl(control, []byte("delkey service="+keyringService+"\n"))
+	err = writeFactotumControl(control, []byte("delkey proto=pass service="+keyringService+" collection=login\n"))
 	if err != nil {
 		var rpcErr client.Error
 		if !errors.As(err, &rpcErr) || rpcErr != "found no keys to delete" {
@@ -387,7 +427,10 @@ func writeFactotumControl(control *client.Fid, command []byte) error {
 	return nil
 }
 
-func serializeKeyring(records []*storedRecord) ([]byte, error) {
+func serializeKeyring(metadata collectionMetadata, records []*storedRecord) ([]byte, error) {
+	if strings.ContainsAny(metadata.label, "\r\n") {
+		return nil, errors.New("collection label cannot contain line breaks")
+	}
 	sorted := append([]*storedRecord(nil), records...)
 	sort.Slice(sorted, func(i, j int) bool {
 		return sorted[i].path < sorted[j].path
@@ -398,7 +441,8 @@ func serializeKeyring(records []*storedRecord) ([]byte, error) {
 			clear(line)
 		}
 	}()
-	size := 0
+	header := []byte(fmt.Sprintf("label=%s\nctime=%d\nmtime=%d\n", quoteFactotum(metadata.label), metadata.created, metadata.modified))
+	size := len(header)
 	for _, record := range sorted {
 		line, err := formatFactotumRecord(record)
 		if err != nil {
@@ -408,6 +452,8 @@ func serializeKeyring(records []*storedRecord) ([]byte, error) {
 		size += len(line) + 1
 	}
 	output := make([]byte, 0, size)
+	output = append(output, header...)
+	clear(header)
 	for _, line := range lines {
 		output = append(output, line...)
 		output = append(output, '\n')
@@ -420,7 +466,7 @@ func formatFactotumRecord(record *storedRecord) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	values := []string{record.collectionLabel, record.label, record.attributes["username"]}
+	values := []string{record.label, record.attributes["username"], record.contentType}
 	for key, value := range record.attributes {
 		if strings.Contains(key, "=") {
 			return nil, fmt.Errorf("attribute name %q contains '=' and cannot be stored in factotum", key)
@@ -438,13 +484,11 @@ func formatFactotumRecord(record *storedRecord) ([]byte, error) {
 		"service=" + quoteFactotum(keyringService),
 		"collection=" + quoteFactotum(collection),
 		"id=" + quoteFactotum(itemID),
-		"collection_label=" + quoteFactotum(record.collectionLabel),
 		"label=" + quoteFactotum(record.label),
 		"user=" + quoteFactotum(record.attributes["username"]),
-		"created=" + strconv.FormatUint(record.created, 10),
-		"modified=" + strconv.FormatUint(record.modified, 10),
-		"content_type=" + quoteFactotum(base64.StdEncoding.EncodeToString([]byte(record.contentType))),
-		"parameters=" + quoteFactotum(base64.StdEncoding.EncodeToString(record.parameters)),
+		"ctime=" + strconv.FormatUint(record.created, 10),
+		"mtime=" + strconv.FormatUint(record.modified, 10),
+		"mimetype=" + quoteFactotum(record.contentType),
 	}
 	keys := make([]string, 0, len(record.attributes))
 	for key := range record.attributes {
@@ -455,8 +499,11 @@ func formatFactotumRecord(record *storedRecord) ([]byte, error) {
 		value := key + "=" + record.attributes[key]
 		fields = append(fields, "attr="+quoteFactotum(value))
 	}
-	if len(fields) > maxFactotumKeyFields {
+	if len(fields)+1 > maxFactotumKeyFields {
 		return nil, errors.New("too many fields for a factotum key")
+	}
+	if len(strings.Join(fields, " "))+len(" !password?\n") >= 4091 {
+		return nil, errors.New("factotum key metadata is too large to list")
 	}
 	prefix := strings.Join(fields, " ") + " !password='"
 	encodedLen := base64.StdEncoding.EncodedLen(len(record.value))
@@ -479,6 +526,9 @@ func recordIdentifiers(record *itemRecord) (string, string, error) {
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return "", "", fmt.Errorf("invalid item path %q", record.path)
 	}
+	if parts[0] != "login" {
+		return "", "", fmt.Errorf("item path %q is not in the login collection", record.path)
+	}
 	if strings.ContainsAny(parts[0]+parts[1], " \t\r\n=") {
 		return "", "", fmt.Errorf("item path %q contains unsupported characters", record.path)
 	}
@@ -492,16 +542,110 @@ func quoteFactotum(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
 }
 
-func parseKeyring(contents []byte) ([]*storedRecord, error) {
+func parseKeyring(contents []byte) (collectionMetadata, []*storedRecord, error) {
+	metadata := collectionMetadata{label: "Login"}
 	var records []*storedRecord
+	header := make(map[string]bool)
+	keysStarted := false
 	for _, line := range bytes.Split(contents, []byte{'\n'}) {
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 || line[0] == '#' {
 			continue
 		}
+		if !keysStarted && (bytes.HasPrefix(line, []byte("label=")) ||
+			bytes.HasPrefix(line, []byte("ctime=")) || bytes.HasPrefix(line, []byte("mtime="))) {
+			name, value, err := parseCollectionHeaderLine(line)
+			if err != nil {
+				eraseRecordSecrets(records)
+				return collectionMetadata{}, nil, err
+			}
+			if header[name] {
+				eraseRecordSecrets(records)
+				return collectionMetadata{}, nil, fmt.Errorf("duplicate collection metadata field %q", name)
+			}
+			header[name] = true
+			switch name {
+			case "label":
+				metadata.label = value
+			case "ctime":
+				metadata.created, err = strconv.ParseUint(value, 10, 64)
+			case "mtime":
+				metadata.modified, err = strconv.ParseUint(value, 10, 64)
+			}
+			if err != nil {
+				eraseRecordSecrets(records)
+				return collectionMetadata{}, nil, fmt.Errorf("invalid collection metadata field %q: %w", name, err)
+			}
+			continue
+		}
+		if len(header) != 0 && len(header) != 3 && (keysStarted || bytes.HasPrefix(line, []byte("key "))) {
+			eraseRecordSecrets(records)
+			return collectionMetadata{}, nil, errors.New("incomplete collection metadata header")
+		}
+		if bytes.HasPrefix(line, []byte("label=")) || bytes.HasPrefix(line, []byte("ctime=")) || bytes.HasPrefix(line, []byte("mtime=")) {
+			eraseRecordSecrets(records)
+			return collectionMetadata{}, nil, errors.New("collection metadata header must precede key records")
+		}
+		keysStarted = true
 		record, err := parseFactotumRecord(line)
 		if err != nil {
 			eraseRecordSecrets(records)
+			return collectionMetadata{}, nil, err
+		}
+		if record == nil {
+			eraseRecordSecrets(records)
+			return collectionMetadata{}, nil, errors.New("unexpected key in login collection")
+		}
+		records = append(records, record)
+	}
+	if len(header) != 0 && len(header) != 3 {
+		eraseRecordSecrets(records)
+		return collectionMetadata{}, nil, errors.New("incomplete collection metadata header")
+	}
+	return metadata, records, nil
+}
+
+func parseCollectionHeaderLine(line []byte) (string, string, error) {
+	raw := string(line)
+	token, rest, err := nextFactotumToken(line)
+	if err != nil || len(bytes.TrimSpace(rest)) != 0 {
+		return "", "", errors.New("invalid collection metadata header line")
+	}
+	index := bytes.IndexByte(token, '=')
+	if index < 1 {
+		return "", "", errors.New("invalid collection metadata header line")
+	}
+	name, value := string(token[:index]), string(token[index+1:])
+	switch name {
+	case "label":
+		if !strings.HasPrefix(raw, "label='") || raw != "label="+quoteFactotum(value) {
+			return "", "", errors.New("invalid quoted collection label")
+		}
+	case "ctime", "mtime":
+		rawValue := strings.TrimPrefix(raw, name+"=")
+		if len(value) == 0 || bytes.IndexFunc([]byte(rawValue), func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+			return "", "", fmt.Errorf("invalid collection metadata field %q", name)
+		}
+	default:
+		return "", "", fmt.Errorf("unknown collection metadata field %q", name)
+	}
+	return name, value, nil
+}
+
+func parseFactotumRecord(line []byte) (*storedRecord, error) {
+	record, _, err := parseFactotumKey(line, true)
+	return record, err
+}
+
+func parseFactotumList(contents []byte) ([]*itemRecord, error) {
+	var records []*itemRecord
+	for _, line := range bytes.Split(contents, []byte{'\n'}) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || (!bytes.HasPrefix(line, []byte("key ")) && !bytes.HasPrefix(line, []byte("key\t"))) {
+			continue
+		}
+		_, record, err := parseFactotumKey(line, false)
+		if err != nil {
 			return nil, err
 		}
 		if record != nil {
@@ -511,154 +655,174 @@ func parseKeyring(contents []byte) ([]*storedRecord, error) {
 	return records, nil
 }
 
-func parseFactotumRecord(line []byte) (*storedRecord, error) {
+func parseFactotumKey(line []byte, includeSecret bool) (*storedRecord, *itemRecord, error) {
 	first, rest, err := nextFactotumToken(line)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !bytes.Equal(first, []byte("key")) {
-		return nil, errors.New("invalid keyring record: expected key command")
+		return nil, nil, errors.New("invalid keyring record: expected key command")
 	}
 	fields := make(map[string][]string)
 	var password []byte
+	var encodedPasswords [][]byte
 	passwordCount := 0
+	malformed := false
 	keepPassword := false
 	defer func() {
 		if !keepPassword {
 			clear(password)
 		}
+		for _, encoded := range encodedPasswords {
+			clear(encoded)
+		}
 	}()
 	for len(bytes.TrimSpace(rest)) != 0 {
 		token, remaining, err := nextFactotumToken(rest)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		rest = remaining
 		index := bytes.IndexByte(token, '=')
 		if index < 1 {
-			return nil, errors.New("invalid keyring field")
+			if bytes.Equal(token, []byte("!password?")) {
+				continue
+			}
+			if includeSecret {
+				return nil, nil, errors.New("invalid keyring field")
+			}
+			malformed = true
+			continue
 		}
 		name := string(token[:index])
 		if name == "!password" {
 			passwordCount++
-			if passwordCount != 1 {
-				return nil, errors.New("keyring record contains multiple password fields")
+			if includeSecret {
+				encodedPasswords = append(encodedPasswords, bytes.Clone(token[index+1:]))
 			}
-			encoded := token[index+1:]
-			password = make([]byte, base64.StdEncoding.DecodedLen(len(encoded)))
-			n, err := base64.StdEncoding.Decode(password, encoded)
-			if err != nil {
-				return nil, errors.New("invalid base64 keyring secret")
-			}
-			password = password[:n]
 		} else {
 			fields[name] = append(fields[name], string(token[index+1:]))
 		}
 	}
+	if !containsFieldValue(fields["proto"], "pass") || !containsFieldValue(fields["service"], keyringService) {
+		return nil, nil, nil
+	}
+
 	proto, err := requiredFactotumField(fields, "proto")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	service, err := requiredFactotumField(fields, "service")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if proto != "pass" || service != keyringService {
-		return nil, nil
+		return nil, nil, nil
 	}
-
 	collection, err := requiredFactotumField(fields, "collection")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if collection != "login" {
+		return nil, nil, nil
+	}
+	if malformed {
+		return nil, nil, errors.New("invalid keyring field")
 	}
 	itemID, err := requiredFactotumField(fields, "id")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	label, err := requiredFactotumField(fields, "label")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	collectionLabel, err := requiredFactotumField(fields, "collection_label")
+	if includeSecret && passwordCount != 1 {
+		return nil, nil, errors.New("keyring record must contain exactly one password field")
+	}
+	if !includeSecret && passwordCount > 1 {
+		return nil, nil, errors.New("keyring record contains multiple password fields")
+	}
+	if includeSecret {
+		password = make([]byte, base64.StdEncoding.DecodedLen(len(encodedPasswords[0])))
+		n, err := base64.StdEncoding.Decode(password, encodedPasswords[0])
+		if err != nil {
+			return nil, nil, errors.New("invalid base64 keyring secret")
+		}
+		password = password[:n]
+	}
+	contentType, err := requiredFactotumField(fields, "mimetype")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if passwordCount != 1 {
-		return nil, errors.New("keyring record must contain exactly one password field")
-	}
-	encodedParameters, err := requiredFactotumField(fields, "parameters")
+	createdText, err := requiredFactotumField(fields, "ctime")
 	if err != nil {
-		return nil, err
-	}
-	parameters, err := base64.StdEncoding.DecodeString(encodedParameters)
-	if err != nil {
-		return nil, fmt.Errorf("decode keyring secret parameters: %w", err)
-	}
-	encodedContentType, err := requiredFactotumField(fields, "content_type")
-	if err != nil {
-		return nil, err
-	}
-	contentType, err := base64.StdEncoding.DecodeString(encodedContentType)
-	if err != nil {
-		return nil, fmt.Errorf("decode keyring content type: %w", err)
-	}
-	createdText, err := requiredFactotumField(fields, "created")
-	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	created, err := strconv.ParseUint(createdText, 10, 64)
 	if err != nil {
-		return nil, fmt.Errorf("decode keyring creation time: %w", err)
+		return nil, nil, fmt.Errorf("decode keyring creation time: %w", err)
 	}
-	modifiedText, err := requiredFactotumField(fields, "modified")
+	modifiedText, err := requiredFactotumField(fields, "mtime")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	modified, err := strconv.ParseUint(modifiedText, 10, 64)
 	if err != nil {
-		return nil, fmt.Errorf("decode keyring modification time: %w", err)
+		return nil, nil, fmt.Errorf("decode keyring modification time: %w", err)
 	}
 
 	attributes := make(map[string]string)
 	for _, value := range fields["attr"] {
 		separator := strings.IndexByte(value, '=')
 		if separator < 0 {
-			return nil, fmt.Errorf("invalid keyring attribute %q", value)
+			return nil, nil, fmt.Errorf("invalid keyring attribute %q", value)
 		}
 		name := value[:separator]
 		if _, exists := attributes[name]; exists {
-			return nil, fmt.Errorf("duplicate keyring attribute %q", name)
+			return nil, nil, fmt.Errorf("duplicate keyring attribute %q", name)
 		}
 		attributes[name] = value[separator+1:]
 	}
 	userName, err := requiredFactotumField(fields, "user")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if userName != "" {
 		if existing, ok := attributes["username"]; ok && existing != userName {
-			return nil, errors.New("keyring user field conflicts with username attribute")
+			return nil, nil, errors.New("keyring user field conflicts with username attribute")
 		}
 		attributes["username"] = userName
 	}
 
-	collectionPath := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/secrets/collection/%s", collection))
+	collectionPath := dbus.ObjectPath("/org/freedesktop/secrets/collection/login")
 	path := dbus.ObjectPath(fmt.Sprintf("%s/%s", collectionPath, itemID))
 	if !collectionPath.IsValid() || !path.IsValid() {
-		return nil, errors.New("keyring record contains an invalid collection or item identifier")
+		return nil, nil, errors.New("keyring record contains an invalid collection or item identifier")
+	}
+	item := &itemRecord{
+		path:           path,
+		collectionPath: collectionPath,
+		label:          label,
+		attributes:     attributes,
+		contentType:    contentType,
+		created:        created,
+		modified:       modified,
+	}
+	if !includeSecret {
+		return nil, item, nil
 	}
 	keepPassword = true
-	return &storedRecord{itemRecord: &itemRecord{
-		path:            path,
-		collectionPath:  collectionPath,
-		collectionLabel: collectionLabel,
-		label:           label,
-		attributes:      attributes,
-		parameters:      parameters,
-		contentType:     string(contentType),
-		created:         created,
-		modified:        modified,
-	}, value: password}, nil
+	return &storedRecord{itemRecord: item, value: password}, item, nil
+}
+
+func containsFieldValue(values []string, value string) bool {
+	for _, candidate := range values {
+		if candidate == value {
+			return true
+		}
+	}
+	return false
 }
 
 func requiredFactotumField(fields map[string][]string, key string) (string, error) {

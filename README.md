@@ -21,15 +21,22 @@ Use `-d` to print a startup message:
 
 ## Secstore
 
-The first request that reads or changes keyring data loads the `keyring` file
-from secstore and installs its `proto=pass service=keyring` entries in the
-running factotum. Changes are written back to that secstore file.
+Only the default `login` collection is supported. It starts locked. Unlocking
+reads the encrypted `keyring.login` file from secstore and loads its keys into
+Factotum; locking deletes only this collection's keys from Factotum. A missing
+file is created on the first `CreateItem`, not on unlock. Before its metadata
+has been loaded, the collection label is `Login` and its timestamps are zero.
+Once loaded, collection metadata remains available while locked.
 
-Each Secret Service item is stored as one Factotum key. Its collection and
-item identifiers and display labels are metadata fields; lookup attributes
-are stored as `attr='name=value'`, and the secret bytes are Base64-encoded in
+The decrypted file starts with collection metadata (`label`, `ctime`, and
+`mtime`), followed by one `key` line per item. Each key has a collection ID and
+an item ID, and stores its label, `ctime`, `mtime`, and `mimetype`. Lookup
+attributes are stored as `attr='name=value'`; the secret bytes are Base64 in
 the private `!password` field. Attribute names containing `=` and fields
-containing line breaks cannot be represented and are rejected.
+containing line breaks cannot be represented and are rejected. The `mimetype`
+is quoted text, not Base64. Session parameters are not persisted; the supported
+`plain` session uses empty parameters. Existing `keyring` files are not
+migrated.
 
 Set `SECSTORE_PASSWORD` in the daemon's environment. `SECSTORE` may specify
 the secstore address (default `secstore:5356`), and `SECSTORE_USER` may
@@ -41,12 +48,17 @@ an environment variable can be visible to other processes with sufficient
 permissions. This is a temporary input mechanism until an interactive prompt
 is implemented.
 
-The service keeps item metadata in memory but retrieves secret values from
-Factotum when needed. It clears temporary secret buffers that it owns after
+The service retrieves item metadata and secret values from Factotum when needed,
+without retaining item records between requests. It clears temporary secret
+buffers that it owns after
 loading or saving, and clears input buffers after item creation. The buffers
 returned for D-Bus replies must remain valid until the D-Bus library sends them;
 the library's internal copies are outside the service's control. The `plain`
 session sends secrets unencrypted over D-Bus.
+
+While locked, item metadata is not available, so `Service.SearchItems` cannot
+report matching locked items. Interactive prompts, session validation and
+collection deletion are not yet implemented.
 
 Optionally build with `GOEXPERIMENT=runtimesecret go build` to use Go's
 experimental `runtime/secret` for secstore operations and Factotum secret RPC
