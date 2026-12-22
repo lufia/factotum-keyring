@@ -590,6 +590,26 @@ func TestSessionOwnerEnforcementAndDisconnectCleanup(t *testing.T) {
 	}
 }
 
+func TestHandleNameOwnerChangedIgnoresUnrelatedSignals(t *testing.T) {
+	s := newServer()
+	for _, signal := range []*dbus.Signal{
+		nil,
+		{Name: "org.freedesktop.DBus.NameAcquired", Body: []any{":1.2"}},
+	} {
+		if err := s.handleNameOwnerChanged(signal); err != nil {
+			t.Errorf("handleNameOwnerChanged(%#v) = %v, want nil", signal, err)
+		}
+		for _, signal := range []*dbus.Signal{
+			{Name: "org.freedesktop.DBus.NameOwnerChanged", Body: []any{":1.2"}},
+			{Name: "org.freedesktop.DBus.NameOwnerChanged", Body: []any{":1.2", uint32(1), ""}},
+		} {
+			if err := s.handleNameOwnerChanged(signal); err == nil {
+				t.Errorf("handleNameOwnerChanged(%#v) accepted malformed signal", signal)
+			}
+		}
+	}
+}
+
 func TestLoginLifecycle(t *testing.T) {
 	backend := &testKeyringBackend{}
 	s := newServer()
