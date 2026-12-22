@@ -51,6 +51,73 @@ type credentialTestBackend struct {
 	loadComplete         chan struct{}
 }
 
+type writePromptTestBackend struct {
+	*testKeyringBackend
+	secstore *secstoreBackend
+}
+
+func (b *writePromptTestBackend) Save(metadata collectionMetadata, records []*storedRecord) error {
+	return b.secstore.Save(metadata, records)
+}
+
+func TestClientDisconnectDuringWritePrompt(t *testing.T) {
+	s := newPersistentServer()
+	secstoreBackend := s.backend.(*secstoreBackend)
+	remote := &testSecstoreSession{}
+	secstoreBackend.connect = func(password []byte, _ func() (string, error)) (secstoreSession, []byte, error) {
+		clear(password)
+		return remote, make([]byte, 16), nil
+	}
+	s.backend = &writePromptTestBackend{testKeyringBackend: &testKeyringBackend{}, secstore: secstoreBackend}
+	s.loaded = true
+	session := openTestSession(t, s)
+	started, resume := make(chan struct{}), make(chan struct{})
+	s.pinentry = func(_, _, _ string) (string, error) {
+		close(started)
+		<-resume
+		return "test password", nil
+	}
+	result := make(chan *dbus.Error, 1)
+	go func() {
+		_, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("secret")}, false, testSender)
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("password prompt did not start")
+	}
+	disconnected := make(chan error, 1)
+	go func() {
+		disconnected <- s.handleNameOwnerChanged(&dbus.Signal{
+			Name: "org.freedesktop.DBus.NameOwnerChanged",
+			Body: []any{string(testSender), string(testSender), ""},
+		})
+	}()
+	select {
+	case err := <-disconnected:
+		if err != nil {
+			close(resume)
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		close(resume)
+		t.Fatal("client disconnect blocked by password prompt")
+	}
+	close(resume)
+	select {
+	case callErr := <-result:
+		if callErr == nil {
+			t.Fatal("write succeeded after client disconnected")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("write did not finish")
+	}
+	if remote.file != nil || remote.closed != 1 {
+		t.Fatalf("remote file=%v, closes=%d", remote.file != nil, remote.closed)
+	}
+}
+
 func (b *credentialTestBackend) LoadWithCredentials(password []byte, requestPIN func() (string, error)) (collectionMetadata, []*storedRecord, bool, error) {
 	if b.loadComplete != nil {
 		defer close(b.loadComplete)

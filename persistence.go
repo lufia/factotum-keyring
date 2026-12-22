@@ -41,8 +41,18 @@ type collectionMetadata struct {
 }
 
 type secstoreBackend struct {
-	session *secstore.Secstore
-	fileKey []byte
+	requestPassword func() ([]byte, error)
+	requestPIN      func() (string, error)
+	connect         func([]byte, func() (string, error)) (secstoreSession, []byte, error)
+	beforeWrite     func() error
+}
+
+type secstoreSession interface {
+	Files() ([]secstore.DirEntry, error)
+	GetFile(string, uint64) ([]byte, error)
+	PutFile(string, []byte) error
+	Remove(string) error
+	Close()
 }
 
 func mountFactotum() (*client.Fsys, error) {
@@ -192,21 +202,16 @@ func (b *secstoreBackend) Load() (collectionMetadata, []*storedRecord, bool, err
 }
 
 func (b *secstoreBackend) LoadWithCredentials(password []byte, promptPIN func() (string, error)) (metadata collectionMetadata, records []*storedRecord, exists bool, err error) {
-	b.close()
 	withSecretMode(func() {
-		var session *secstore.Secstore
+		var session secstoreSession
 		var fileKey []byte
-		session, fileKey, err = openSecstoreWithCredentials(password, promptPIN)
+		session, fileKey, err = b.connectWithCredentials(password, promptPIN)
 		if err != nil {
 			return
 		}
+		defer session.Close()
+		defer secstore.EraseKey(fileKey)
 		metadata, records, exists, err = loadSecstoreSession(session, fileKey)
-		if err != nil {
-			session.Close()
-			secstore.EraseKey(fileKey)
-			return
-		}
-		b.session, b.fileKey = session, fileKey
 	})
 	if err != nil {
 		return collectionMetadata{}, nil, false, err
@@ -214,7 +219,7 @@ func (b *secstoreBackend) LoadWithCredentials(password []byte, promptPIN func() 
 	return metadata, records, exists, nil
 }
 
-func loadSecstoreSession(session *secstore.Secstore, fileKey []byte) (collectionMetadata, []*storedRecord, bool, error) {
+func loadSecstoreSession(session secstoreSession, fileKey []byte) (collectionMetadata, []*storedRecord, bool, error) {
 	files, err := session.Files()
 	if err != nil {
 		return collectionMetadata{}, nil, false, fmt.Errorf("list secstore files: %w", err)
@@ -248,23 +253,65 @@ func loadSecstoreSession(session *secstore.Secstore, fileKey []byte) (collection
 }
 
 func (b *secstoreBackend) Save(metadata collectionMetadata, records []*storedRecord) (err error) {
-	if b.session == nil {
-		return errors.New("secstore session is not open")
-	}
 	withSecretMode(func() {
-		err = saveSecstoreSession(metadata, records, b.session, b.fileKey)
+		var session secstoreSession
+		var fileKey []byte
+		session, fileKey, err = b.open()
+		if err != nil {
+			return
+		}
+		defer session.Close()
+		defer secstore.EraseKey(fileKey)
+		if b.beforeWrite != nil {
+			if err = b.beforeWrite(); err != nil {
+				return
+			}
+		}
+		err = saveSecstoreSession(metadata, records, session, fileKey)
 	})
 	return err
 }
 
-func (b *secstoreBackend) Remove() error {
-	if b.session == nil {
-		return errors.New("secstore session is not open")
-	}
-	return removeSecstoreFile(b.session)
+func (b *secstoreBackend) Remove() (err error) {
+	withSecretMode(func() {
+		var session secstoreSession
+		var fileKey []byte
+		session, fileKey, err = b.open()
+		if err != nil {
+			return
+		}
+		defer session.Close()
+		defer secstore.EraseKey(fileKey)
+		if b.beforeWrite != nil {
+			if err = b.beforeWrite(); err != nil {
+				return
+			}
+		}
+		err = removeSecstoreFile(session)
+	})
+	return err
 }
 
-func removeSecstoreFile(session *secstore.Secstore) error {
+func (b *secstoreBackend) open() (secstoreSession, []byte, error) {
+	if b.requestPassword == nil {
+		return nil, nil, errors.New("secstore credentials are required")
+	}
+	password, err := b.requestPassword()
+	if err != nil {
+		clear(password)
+		return nil, nil, fmt.Errorf("request secstore password: %w", err)
+	}
+	return b.connectWithCredentials(password, b.requestPIN)
+}
+
+func (b *secstoreBackend) connectWithCredentials(password []byte, promptPIN func() (string, error)) (secstoreSession, []byte, error) {
+	if b.connect != nil {
+		return b.connect(password, promptPIN)
+	}
+	return openSecstoreWithCredentials(password, promptPIN)
+}
+
+func removeSecstoreFile(session secstoreSession) error {
 	files, err := session.Files()
 	if err != nil {
 		return fmt.Errorf("list secstore files before removal: %w", err)
@@ -294,7 +341,7 @@ func removeSecstoreFile(session *secstore.Secstore) error {
 	return nil
 }
 
-func saveSecstoreSession(metadata collectionMetadata, records []*storedRecord, session *secstore.Secstore, fileKey []byte) error {
+func saveSecstoreSession(metadata collectionMetadata, records []*storedRecord, session secstoreSession, fileKey []byte) error {
 	plain, err := serializeKeyring(metadata, records)
 	if err != nil {
 		return err
@@ -323,19 +370,6 @@ func saveSecstoreSession(metadata collectionMetadata, records []*storedRecord, s
 		return fmt.Errorf("secstore %q did not retain the written contents", keyringFileName)
 	}
 	return nil
-}
-
-func (b *secstoreBackend) Close() {
-	b.close()
-}
-
-func (b *secstoreBackend) close() {
-	if b.session != nil {
-		b.session.Close()
-		b.session = nil
-	}
-	secstore.EraseKey(b.fileKey)
-	b.fileKey = nil
 }
 
 func (secstoreBackend) Apply(records []*storedRecord) error {

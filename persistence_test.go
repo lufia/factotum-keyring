@@ -296,28 +296,21 @@ func TestFactotumApplyIntegration(t *testing.T) {
 
 func openSecstoreIntegrationBackend(t *testing.T) *secstoreBackend {
 	t.Helper()
-	password := []byte(os.Getenv("SECSTORE_PASSWORD"))
-	if len(password) == 0 {
+	if os.Getenv("SECSTORE_PASSWORD") == "" {
 		t.Fatal("SECSTORE_PASSWORD is required by this destructive integration test")
 	}
-	var session *secstore.Secstore
-	var fileKey []byte
-	var err error
-	withSecretMode(func() {
-		session, fileKey, err = openSecstoreWithCredentials(password, func() (string, error) {
+	return &secstoreBackend{
+		requestPassword: func() ([]byte, error) {
+			return []byte(os.Getenv("SECSTORE_PASSWORD")), nil
+		},
+		requestPIN: func() (string, error) {
 			pin := os.Getenv("SECSTORE_PIN")
 			if pin == "" {
 				return "", errors.New("SECSTORE_PIN is required by this integration test")
 			}
 			return pin, nil
-		})
-	})
-	if err != nil {
-		t.Fatal(err)
+		},
 	}
-	backend := &secstoreBackend{session: session, fileKey: fileKey}
-	t.Cleanup(backend.Close)
-	return backend
 }
 
 func TestSecstoreBackendRequiresAuthenticatedSession(t *testing.T) {
@@ -330,6 +323,91 @@ func TestSecstoreBackendRequiresAuthenticatedSession(t *testing.T) {
 	}
 	if err := backend.Remove(); err == nil {
 		t.Fatal("Remove succeeded without an authenticated secstore session")
+	}
+}
+
+type testSecstoreSession struct {
+	file   []byte
+	closed int
+	err    error
+}
+
+func (s *testSecstoreSession) Files() ([]secstore.DirEntry, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	if s.file == nil {
+		return nil, nil
+	}
+	return []secstore.DirEntry{{Name: keyringFileName}}, nil
+}
+
+func (s *testSecstoreSession) GetFile(string, uint64) ([]byte, error) {
+	return bytes.Clone(s.file), nil
+}
+
+func (s *testSecstoreSession) PutFile(_ string, data []byte) error {
+	if s.err != nil {
+		return s.err
+	}
+	s.file = bytes.Clone(data)
+	return nil
+}
+
+func (s *testSecstoreSession) Remove(string) error {
+	s.file = nil
+	return nil
+}
+
+func (s *testSecstoreSession) Close() { s.closed++ }
+
+func TestSecstoreOperationsCloseConnections(t *testing.T) {
+	session := &testSecstoreSession{}
+	prompts, pins, connections := 0, 0, 0
+	backend := &secstoreBackend{
+		requestPassword: func() ([]byte, error) {
+			prompts++
+			return []byte("test password"), nil
+		},
+		requestPIN: func() (string, error) {
+			pins++
+			return "test PIN", nil
+		},
+		connect: func(password []byte, promptPIN func() (string, error)) (secstoreSession, []byte, error) {
+			defer clear(password)
+			connections++
+			if session.closed != connections-1 {
+				t.Fatal("previous connection was not closed")
+			}
+			if promptPIN != nil {
+				if _, err := promptPIN(); err != nil {
+					return nil, nil, err
+				}
+			}
+			return session, make([]byte, 16), nil
+		},
+	}
+	if _, _, _, err := backend.LoadWithCredentials([]byte("test password"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.Save(collectionMetadata{label: "Login"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	session.err = errors.New("list failed")
+	if _, _, _, err := backend.LoadWithCredentials([]byte("test password"), nil); err == nil {
+		t.Fatal("LoadWithCredentials succeeded after session failure")
+	}
+	if err := backend.Save(collectionMetadata{label: "Login"}, nil); err == nil {
+		t.Fatal("Save succeeded after session failure")
+	}
+	if err := backend.Remove(); err == nil {
+		t.Fatal("Remove succeeded after session failure")
+	}
+	if prompts != 4 || pins != 4 || connections != 6 || session.closed != 6 {
+		t.Fatalf("password prompts=%d PIN prompts=%d connections=%d closes=%d", prompts, pins, connections, session.closed)
 	}
 }
 
@@ -380,7 +458,7 @@ func TestSecstoreIntegration(t *testing.T) {
 	if err := backend.Save(collectionMetadata{label: "Login"}, []*storedRecord{record}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
-	_, records, _, err := loadSecstoreSession(backend.session, backend.fileKey)
+	_, records, _, err := backend.LoadWithCredentials([]byte(os.Getenv("SECSTORE_PASSWORD")), backend.requestPIN)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -435,6 +513,7 @@ func TestPersistentServerIntegration(t *testing.T) {
 		t.Fatalf("SetSecret: %v", callErr)
 	}
 	restarted := newPersistentServer()
+	restarted.backend = openSecstoreIntegrationBackend(t)
 	restartedSession := openTestSession(t, restarted)
 	if err := unlockTestServer(restarted); err != nil {
 		t.Fatal(err)
@@ -452,7 +531,7 @@ func TestPersistentServerIntegration(t *testing.T) {
 		t.Fatalf("Delete collection: %v", callErr)
 	}
 	verificationBackend := openSecstoreIntegrationBackend(t)
-	_, records, exists, err := loadSecstoreSession(verificationBackend.session, verificationBackend.fileKey)
+	_, records, exists, err := verificationBackend.LoadWithCredentials([]byte(os.Getenv("SECSTORE_PASSWORD")), verificationBackend.requestPIN)
 	if err != nil {
 		t.Fatal(err)
 	}
