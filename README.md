@@ -60,8 +60,9 @@ the library's internal copies are outside the service's control. The `plain`
 session sends secrets unencrypted over D-Bus.
 
 While locked, item metadata is not available, so `Service.SearchItems` cannot
-report matching locked items. Interactive prompts, session ownership checks and
-automatic session cleanup on client disconnect are not yet implemented.
+report matching locked items. Sessions are bound to the D-Bus client that
+opened them; other clients cannot use or close them, and sessions are removed
+when their client disconnects. Interactive prompts are not yet implemented.
 
 Optionally build with `GOEXPERIMENT=runtimesecret go build` to use Go's
 experimental `runtime/secret` for secstore operations and Factotum secret RPC

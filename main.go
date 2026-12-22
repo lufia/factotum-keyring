@@ -201,7 +201,7 @@ func (s *server) save(items map[dbus.ObjectPath]*itemRecord, changed dbus.Object
 	return nil
 }
 
-func (s *server) OpenSession(algorithm string, input dbus.Variant) (dbus.Variant, dbus.ObjectPath, *dbus.Error) {
+func (s *server) OpenSession(algorithm string, input dbus.Variant, sender dbus.Sender) (dbus.Variant, dbus.ObjectPath, *dbus.Error) {
 	if algorithm != "plain" {
 		return dbus.MakeVariant(""), "", &dbus.Error{Name: "org.freedesktop.DBus.Error.NotSupported", Body: []any{fmt.Sprintf("unsupported session algorithm %q", algorithm)}}
 	}
@@ -212,7 +212,7 @@ func (s *server) OpenSession(algorithm string, input dbus.Variant) (dbus.Variant
 	defer s.mu.Unlock()
 	path := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/secrets/session/%d", s.nextSession))
 	s.nextSession++
-	session := &sessionObject{server: s, path: path}
+	session := &sessionObject{server: s, path: path, owner: string(sender)}
 	if s.conn != nil {
 		if err := exportObject(s.conn, session, path, sessionInterface); err != nil {
 			return dbus.MakeVariant(""), "", dbus.MakeFailedError(err)
@@ -223,8 +223,9 @@ func (s *server) OpenSession(algorithm string, input dbus.Variant) (dbus.Variant
 }
 
 // validateSession is called while holding s.mu.
-func (s *server) validateSession(path dbus.ObjectPath) *dbus.Error {
-	if _, ok := s.sessions[path]; !ok {
+func (s *server) validateSession(path dbus.ObjectPath, sender dbus.Sender) *dbus.Error {
+	session, ok := s.sessions[path]
+	if !ok || session.owner != string(sender) {
 		return &dbus.Error{Name: "org.freedesktop.Secret.Error.NoSession", Body: []any{"session does not exist"}}
 	}
 	return nil
@@ -327,10 +328,10 @@ func (s *server) SearchItems(attributes map[string]string) ([]dbus.ObjectPath, [
 	return unlocked, locked, nil
 }
 
-func (s *server) GetSecrets(paths []dbus.ObjectPath, session dbus.ObjectPath) (map[dbus.ObjectPath]Secret, *dbus.Error) {
+func (s *server) GetSecrets(paths []dbus.ObjectPath, session dbus.ObjectPath, sender dbus.Sender) (map[dbus.ObjectPath]Secret, *dbus.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.validateSession(session); err != nil {
+	if err := s.validateSession(session, sender); err != nil {
 		return nil, err
 	}
 	items, err := s.listItems()
@@ -441,7 +442,7 @@ func (c *collectionObject) Delete() (dbus.ObjectPath, *dbus.Error) {
 	return "/", nil
 }
 
-func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret Secret, replace bool) (dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
+func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret Secret, replace bool, sender dbus.Sender) (dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
 	defer clear(secret.Value)
 	if len(secret.Parameters) != 0 {
 		return "", "/", dbus.MakeFailedError(errors.New("plain session parameters must be empty"))
@@ -474,7 +475,7 @@ func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret
 	s := c.server
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.validateSession(secret.Session); err != nil {
+	if err := s.validateSession(secret.Session, sender); err != nil {
 		return "", "/", err
 	}
 	items, err := s.listItems()
@@ -621,7 +622,7 @@ type itemObject struct {
 	path   dbus.ObjectPath
 }
 
-func (i *itemObject) SetSecret(secret Secret) *dbus.Error {
+func (i *itemObject) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
 	defer clear(secret.Value)
 	if len(secret.Parameters) != 0 {
 		return dbus.MakeFailedError(errors.New("plain session parameters must be empty"))
@@ -632,7 +633,7 @@ func (i *itemObject) SetSecret(secret Secret) *dbus.Error {
 	s := i.server
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.validateSession(secret.Session); err != nil {
+	if err := s.validateSession(secret.Session, sender); err != nil {
 		return err
 	}
 	if !s.loaded {
@@ -655,11 +656,11 @@ func (i *itemObject) SetSecret(secret Secret) *dbus.Error {
 	return nil
 }
 
-func (i *itemObject) GetSecret(session dbus.ObjectPath) (Secret, *dbus.Error) {
+func (i *itemObject) GetSecret(session dbus.ObjectPath, sender dbus.Sender) (Secret, *dbus.Error) {
 	s := i.server
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.validateSession(session); err != nil {
+	if err := s.validateSession(session, sender); err != nil {
 		return Secret{}, err
 	}
 	items, err := s.listItems()
@@ -789,30 +790,67 @@ func (i *itemObject) Set(interfaceName, propertyName string, value dbus.Variant)
 type sessionObject struct {
 	server *server
 	path   dbus.ObjectPath
+	owner  string
 }
 
-func (s *sessionObject) Close() *dbus.Error {
-	s.server.mu.Lock()
-	defer s.server.mu.Unlock()
-	if err := s.server.validateSession(s.path); err != nil {
-		return err
+func (s *server) unexportSession(path dbus.ObjectPath) error {
+	if s.conn == nil {
+		return nil
 	}
-	delete(s.server.sessions, s.path)
-	if s.server.conn != nil {
-		if err := s.server.conn.Export(nil, s.path, sessionInterface); err != nil {
-			return dbus.MakeFailedError(err)
-		}
-		if err := s.server.conn.Export(nil, s.path, propertiesInterface); err != nil {
-			return dbus.MakeFailedError(err)
-		}
+	return errors.Join(
+		s.conn.Export(nil, path, sessionInterface),
+		s.conn.Export(nil, path, propertiesInterface),
+	)
+}
+
+func (session *sessionObject) Close(sender dbus.Sender) *dbus.Error {
+	s := session.server
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, ok := s.sessions[session.path]
+	if !ok || current.owner != string(sender) {
+		return &dbus.Error{Name: "org.freedesktop.Secret.Error.NoSession", Body: []any{"session does not exist"}}
+	}
+	delete(s.sessions, session.path)
+	if err := s.unexportSession(session.path); err != nil {
+		return dbus.MakeFailedError(err)
 	}
 	return nil
 }
 
 type legacyService struct{ server *server }
 
-func (l *legacyService) OpenSession(algorithm string, input dbus.Variant) (dbus.Variant, dbus.ObjectPath, *dbus.Error) {
-	return l.server.OpenSession(algorithm, input)
+func (l *legacyService) OpenSession(algorithm string, input dbus.Variant, sender dbus.Sender) (dbus.Variant, dbus.ObjectPath, *dbus.Error) {
+	return l.server.OpenSession(algorithm, input, sender)
+}
+
+func (s *server) handleNameOwnerChanged(signal *dbus.Signal) error {
+	if signal == nil || signal.Name != "org.freedesktop.DBus.NameOwnerChanged" || len(signal.Body) != 3 {
+		return errors.New("invalid NameOwnerChanged signal")
+	}
+	name, nameOK := signal.Body[0].(string)
+	oldOwner, oldOwnerOK := signal.Body[1].(string)
+	newOwner, newOwnerOK := signal.Body[2].(string)
+	if !nameOK || !oldOwnerOK || !newOwnerOK {
+		return errors.New("invalid NameOwnerChanged signal body")
+	}
+	if !strings.HasPrefix(name, ":") || oldOwner != name || newOwner != "" {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var errs []error
+	for path, session := range s.sessions {
+		if session.owner != name {
+			continue
+		}
+		delete(s.sessions, path)
+		if err := s.unexportSession(path); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func matchAttributes(attributes, query map[string]string) bool {
@@ -876,17 +914,41 @@ func run(debug bool) error {
 			return fmt.Errorf("export legacy service: %w", err)
 		}
 	}
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(signals)
+	matchOptions := []dbus.MatchOption{
+		dbus.WithMatchSender("org.freedesktop.DBus"),
+		dbus.WithMatchInterface("org.freedesktop.DBus"),
+		dbus.WithMatchMember("NameOwnerChanged"),
+	}
+	if err := conn.AddMatchSignal(matchOptions...); err != nil {
+		return fmt.Errorf("subscribe to D-Bus name owner changes: %w", err)
+	}
+	dbusSignals := make(chan *dbus.Signal, 32)
+	conn.Signal(dbusSignals)
+	defer conn.RemoveSignal(dbusSignals)
+	defer func() {
+		if err := conn.RemoveMatchSignal(matchOptions...); err != nil {
+			log.Printf("remove D-Bus name owner change match: %v", err)
+		}
+	}()
+	osSignals := make(chan os.Signal, 1)
+	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(osSignals)
 	if debug {
 		log.Printf("serving %s at %s", serviceName, servicePath)
 	}
-	<-signals
-	if err := s.backend.Apply(nil); err != nil {
-		return fmt.Errorf("clear login keys: %w", err)
+	for {
+		select {
+		case <-osSignals:
+			if err := s.backend.Apply(nil); err != nil {
+				return fmt.Errorf("clear login keys: %w", err)
+			}
+			return nil
+		case dbusSignal := <-dbusSignals:
+			if err := s.handleNameOwnerChanged(dbusSignal); err != nil {
+				log.Printf("handle D-Bus name owner change: %v", err)
+			}
+		}
 	}
-	return nil
 }
 
 func main() {
