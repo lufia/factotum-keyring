@@ -333,6 +333,39 @@ func TestSecstoreBackendRequiresAuthenticatedSession(t *testing.T) {
 	}
 }
 
+func TestSecstoreAddress(t *testing.T) {
+	for _, tt := range []struct {
+		input, want string
+	}{
+		{"", "secstore:5356"},
+		{"store.example", "store.example:5356"},
+		{"store.example:1234", "store.example:1234"},
+		{"tcp!store.example", "store.example:5356"},
+		{"tcp!store.example!1234", "store.example:1234"},
+		{"::1", "[::1]:5356"},
+	} {
+		got, err := secstoreAddress(tt.input)
+		if err != nil || got != tt.want {
+			t.Errorf("secstoreAddress(%q) = %q, %v; want %q", tt.input, got, err, tt.want)
+		}
+	}
+	for _, input := range []string{"udp!host", "tcp!!1234", "tcp!host!", "host:bad:address"} {
+		if _, err := secstoreAddress(input); err == nil {
+			t.Errorf("secstoreAddress(%q) accepted invalid address", input)
+		}
+	}
+}
+
+func TestOpenSecstoreUsesLowercaseEnvironment(t *testing.T) {
+	t.Setenv("SECSTORE_USER", "test")
+	t.Setenv("SECSTORE", "ignored.example:1234")
+	t.Setenv("secstore", "udp!invalid")
+	_, _, err := openSecstoreWithCredentials([]byte("test"), nil)
+	if err == nil || !strings.Contains(err.Error(), "udp!invalid") {
+		t.Fatalf("openSecstoreWithCredentials did not use secstore: %v", err)
+	}
+}
+
 func TestSecstoreIntegration(t *testing.T) {
 	if os.Getenv("SECSTORE_DESTRUCTIVE_INTEGRATION_TEST") != "1" {
 		t.Skip("requires a disposable secstore account; overwrites its keyring file")
