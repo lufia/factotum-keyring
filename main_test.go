@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"testing"
 
 	dbus "github.com/godbus/dbus/v5"
@@ -8,6 +10,7 @@ import (
 
 func TestCreateAndGetItem(t *testing.T) {
 	s := newServer()
+	s.backend = &testKeyringBackend{}
 	collection := &collectionObject{
 		server: s,
 		path:   loginCollectionPath,
@@ -32,6 +35,9 @@ func TestCreateAndGetItem(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateItem: %v", err)
 	}
+	if !bytes.Equal(secret.Value, make([]byte, len(secret.Value))) {
+		t.Fatal("CreateItem did not erase the supplied secret")
+	}
 
 	results, err := collection.SearchItems(map[string]string{
 		"service":  "my-app",
@@ -51,6 +57,38 @@ func TestCreateAndGetItem(t *testing.T) {
 	}
 	if string(got.Value) != "secret" {
 		t.Fatalf("GetSecret value = %q, want %q", got.Value, "secret")
+	}
+}
+
+func TestSecretsAreReadFromBackendAndSurviveMetadataChanges(t *testing.T) {
+	backend := &testKeyringBackend{}
+	s := newServer()
+	s.backend = backend
+	collection := &collectionObject{server: s, path: loginCollectionPath, label: "Login"}
+	path, _, err := collection.CreateItem(nil, Secret{Value: []byte("first")}, false)
+	if err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+	item := &itemObject{server: s, path: path}
+	if err := item.Set(itemInterface, "Label", dbus.MakeVariant("updated")); err != nil {
+		t.Fatalf("Set label: %v", err)
+	}
+	secret, err := item.GetSecret("/org/freedesktop/secrets/session/0")
+	if err != nil || string(secret.Value) != "first" {
+		t.Fatalf("GetSecret after update = %q, %v", secret.Value, err)
+	}
+	clear(secret.Value)
+	for _, buffer := range backend.saveInputs {
+		if !bytes.Equal(buffer, make([]byte, len(buffer))) {
+			t.Fatal("persistence retained a temporary secret buffer")
+		}
+	}
+	backend.getError = errors.New("factotum unavailable")
+	if _, err := item.GetSecret("/org/freedesktop/secrets/session/0"); err == nil {
+		t.Fatal("GetSecret succeeded without Factotum")
+	}
+	if _, err := s.GetSecrets([]dbus.ObjectPath{path}, "/org/freedesktop/secrets/session/0"); err == nil {
+		t.Fatal("GetSecrets succeeded without Factotum")
 	}
 }
 

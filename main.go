@@ -7,6 +7,8 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -39,34 +41,181 @@ type Secret struct {
 }
 
 type itemRecord struct {
-	path       dbus.ObjectPath
-	label      string
-	attributes map[string]string
-	secret     Secret
-	created    uint64
-	modified   uint64
+	path            dbus.ObjectPath
+	collectionPath  dbus.ObjectPath
+	collectionLabel string
+	label           string
+	attributes      map[string]string
+	parameters      []byte
+	contentType     string
+	created         uint64
+	modified        uint64
+}
+
+type storedRecord struct {
+	*itemRecord
+	value []byte
 }
 
 type server struct {
-	conn        *dbus.Conn
-	mu          sync.RWMutex
-	nextSession int
-	nextItem    int
-	sessions    map[dbus.ObjectPath]*sessionObject
-	items       map[dbus.ObjectPath]*itemRecord
-	collections map[dbus.ObjectPath]*collectionObject
-	aliases     map[string]dbus.ObjectPath
+	conn           *dbus.Conn
+	mu             sync.RWMutex
+	persistMu      sync.Mutex
+	backend        keyringBackend
+	loaded         bool
+	nextSession    int
+	nextItem       int
+	nextCollection int
+	sessions       map[dbus.ObjectPath]*sessionObject
+	items          map[dbus.ObjectPath]*itemRecord
+	collections    map[dbus.ObjectPath]*collectionObject
+	aliases        map[string]dbus.ObjectPath
 }
 
 func newServer() *server {
 	s := &server{
-		sessions:    make(map[dbus.ObjectPath]*sessionObject),
-		items:       make(map[dbus.ObjectPath]*itemRecord),
-		collections: make(map[dbus.ObjectPath]*collectionObject),
-		aliases:     make(map[string]dbus.ObjectPath),
+		sessions:       make(map[dbus.ObjectPath]*sessionObject),
+		items:          make(map[dbus.ObjectPath]*itemRecord),
+		collections:    make(map[dbus.ObjectPath]*collectionObject),
+		aliases:        make(map[string]dbus.ObjectPath),
+		nextCollection: 1,
+		loaded:         true,
 	}
 	s.aliases["default"] = loginCollectionPath
 	return s
+}
+
+func newPersistentServer() *server {
+	s := newServer()
+	s.backend = secstoreBackend{}
+	s.loaded = false
+	return s
+}
+
+func (s *server) ensureLoaded() *dbus.Error {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	if s.loaded {
+		return nil
+	}
+
+	records, err := s.backend.Load()
+	if err != nil {
+		return dbus.MakeFailedError(fmt.Errorf("load keyring from secstore: %w", err))
+	}
+	defer func() { eraseRecordSecrets(records) }()
+	collectionLabels := make(map[dbus.ObjectPath]string)
+	seenItems := make(map[dbus.ObjectPath]struct{}, len(records))
+	for _, entry := range records {
+		if entry == nil || entry.itemRecord == nil {
+			return dbus.MakeFailedError(errors.New("keyring contains an empty item"))
+		}
+		record := entry.itemRecord
+		if record.collectionPath == "" {
+			return dbus.MakeFailedError(fmt.Errorf("keyring item %s has no collection path", record.path))
+		}
+		if _, _, err := recordIdentifiers(record); err != nil {
+			return dbus.MakeFailedError(fmt.Errorf("invalid keyring item: %w", err))
+		}
+		if _, ok := seenItems[record.path]; ok {
+			return dbus.MakeFailedError(fmt.Errorf("keyring contains duplicate item %s", record.path))
+		}
+		seenItems[record.path] = struct{}{}
+		if previousLabel, ok := collectionLabels[record.collectionPath]; ok && previousLabel != record.collectionLabel {
+			return dbus.MakeFailedError(fmt.Errorf("keyring entries disagree on the label for collection %s", record.collectionPath))
+		}
+		collectionLabels[record.collectionPath] = record.collectionLabel
+	}
+	if err := s.backend.Apply(records); err != nil {
+		return dbus.MakeFailedError(fmt.Errorf("load keyring into factotum: %w", err))
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.items = make(map[dbus.ObjectPath]*itemRecord, len(records))
+	for _, entry := range records {
+		record := entry.itemRecord
+		collectionPath := record.collectionPath
+		collection := s.collections[collectionPath]
+		if collection == nil {
+			collection = &collectionObject{
+				server: s,
+				path:   collectionPath,
+				label:  record.collectionLabel,
+			}
+			s.collections[collectionPath] = collection
+			if s.conn != nil {
+				if err := exportObject(s.conn, collection, collectionPath, collectionInterface); err != nil {
+					return dbus.MakeFailedError(fmt.Errorf("export collection %s: %w", collectionPath, err))
+				}
+			}
+		} else {
+			collection.label = record.collectionLabel
+		}
+		s.items[record.path] = cloneItemRecord(record)
+		if s.conn != nil {
+			item := &itemObject{server: s, path: record.path}
+			if err := exportObject(s.conn, item, record.path, itemInterface); err != nil {
+				return dbus.MakeFailedError(fmt.Errorf("export item %s: %w", record.path, err))
+			}
+		}
+		if itemID, err := strconv.Atoi(pathBase(record.path)); err == nil && itemID >= s.nextItem {
+			s.nextItem = itemID + 1
+		}
+		if collectionPath != loginCollectionPath {
+			if id, err := strconv.Atoi(pathBase(collectionPath)); err == nil && id >= s.nextCollection {
+				s.nextCollection = id + 1
+			}
+		}
+	}
+	s.loaded = true
+	return nil
+}
+
+func pathBase(path dbus.ObjectPath) string {
+	parts := strings.Split(string(path), "/")
+	return parts[len(parts)-1]
+}
+
+func (s *server) persistCandidateLocked(candidate map[dbus.ObjectPath]*itemRecord, changedPath dbus.ObjectPath, changedSecret []byte) (bool, error) {
+	if s.backend == nil {
+		return false, errors.New("keyring backend is not configured")
+	}
+	records := make([]*storedRecord, 0, len(candidate))
+	defer func() { eraseRecordSecrets(records) }()
+	for _, record := range candidate {
+		entry := &storedRecord{itemRecord: cloneItemRecord(record)}
+		if record.path == changedPath {
+			entry.value = append([]byte(nil), changedSecret...)
+		} else {
+			value, err := s.backend.GetSecret(record)
+			if err != nil {
+				clear(value)
+				s.loaded = false
+				return false, fmt.Errorf("read factotum secret for %s: %w", record.path, err)
+			}
+			entry.value = value
+		}
+		records = append(records, entry)
+	}
+	if err := s.backend.Save(records); err != nil {
+		s.loaded = false
+		return false, err
+	}
+	if err := s.backend.Apply(records); err != nil {
+		s.loaded = false
+		return true, fmt.Errorf("keyring saved to secstore but factotum update failed: %w", err)
+	}
+	return true, nil
+}
+
+func eraseRecordSecrets(records []*storedRecord) {
+	for _, record := range records {
+		if record != nil {
+			clear(record.value)
+			record.value = nil
+		}
+	}
 }
 
 func (s *server) collectionPathsLocked() []dbus.ObjectPath {
@@ -102,6 +251,9 @@ func (s *server) Lock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPa
 }
 
 func (s *server) Unlock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
+	if err := s.ensureLoaded(); err != nil {
+		return nil, "/", err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -119,6 +271,11 @@ func (s *server) Unlock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.Object
 }
 
 func (s *server) CreateCollection(properties map[string]dbus.Variant, alias string) (dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
+	if err := s.ensureLoaded(); err != nil {
+		return "", "/", err
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -128,7 +285,8 @@ func (s *server) CreateCollection(properties map[string]dbus.Variant, alias stri
 			label = value
 		}
 	}
-	path := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/secrets/collection/%d", len(s.collections)+1))
+	path := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/secrets/collection/%d", s.nextCollection))
+	s.nextCollection++
 	collection := &collectionObject{server: s, path: path, label: label}
 	s.collections[path] = collection
 	if alias != "" {
@@ -143,6 +301,9 @@ func (s *server) CreateCollection(properties map[string]dbus.Variant, alias stri
 }
 
 func (s *server) SearchItems(attributes map[string]string) ([]dbus.ObjectPath, *dbus.Error) {
+	if err := s.ensureLoaded(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -156,13 +317,28 @@ func (s *server) SearchItems(attributes map[string]string) ([]dbus.ObjectPath, *
 }
 
 func (s *server) GetSecrets(paths []dbus.ObjectPath, session dbus.ObjectPath) (map[dbus.ObjectPath]Secret, *dbus.Error) {
+	if err := s.ensureLoaded(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	secrets := make(map[dbus.ObjectPath]Secret)
 	for _, path := range paths {
+		if _, ok := secrets[path]; ok {
+			continue
+		}
 		if item, ok := s.items[path]; ok {
-			secrets[path] = item.secret
+			value, err := s.backend.GetSecret(item)
+			if err != nil {
+				clear(value)
+				for _, secret := range secrets {
+					clear(secret.Value)
+				}
+				return nil, dbus.MakeFailedError(fmt.Errorf("read factotum secret for %s: %w", path, err))
+			}
+			secret := Secret{Session: session, Parameters: item.parameters, ContentType: item.contentType, Value: value}
+			secrets[path] = secret
 		}
 	}
 	return secrets, nil
@@ -189,6 +365,9 @@ func (s *server) Get(interfaceName, propertyName string) (dbus.Variant, *dbus.Er
 	switch {
 	case interfaceName == serviceInterface && propertyName == "Collections",
 		interfaceName == serviceInterface+".Collections" && propertyName == "Collections":
+		if err := s.ensureLoaded(); err != nil {
+			return dbus.MakeVariant(nil), err
+		}
 		s.mu.RLock()
 		paths := s.collectionPathsLocked()
 		s.mu.RUnlock()
@@ -202,6 +381,9 @@ func (s *server) Get(interfaceName, propertyName string) (dbus.Variant, *dbus.Er
 func (s *server) GetAll(interfaceName string) (map[string]dbus.Variant, *dbus.Error) {
 	properties := make(map[string]dbus.Variant)
 	if interfaceName == serviceInterface || interfaceName == serviceInterface+".Collections" {
+		if err := s.ensureLoaded(); err != nil {
+			return nil, err
+		}
 		s.mu.RLock()
 		properties["Collections"] = dbus.MakeVariant(s.collectionPathsLocked())
 		s.mu.RUnlock()
@@ -223,6 +405,10 @@ type collectionObject struct {
 }
 
 func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret Secret, replace bool) (dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
+	defer clear(secret.Value)
+	if err := c.server.ensureLoaded(); err != nil {
+		return "", "/", err
+	}
 	label := ""
 	if v, ok := properties[itemInterface+".Label"]; ok {
 		if value, ok := v.Value().(string); ok {
@@ -243,45 +429,70 @@ func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret
 		}
 	}
 
+	c.server.persistMu.Lock()
+	defer c.server.persistMu.Unlock()
 	c.server.mu.Lock()
 	defer c.server.mu.Unlock()
 
 	now := uint64(time.Now().Unix())
 	if replace {
 		for _, item := range c.server.items {
-			if matchAttributes(item.attributes, attributes) {
-				item.label = label
-				item.attributes = attributes
-				item.secret = secret
-				item.modified = now
-				return item.path, "/", nil
+			if item.collectionPath == c.path && matchAttributes(item.attributes, attributes) {
+				record := cloneItemRecord(item)
+				record.label = label
+				record.attributes = attributes
+				record.parameters = secret.Parameters
+				record.contentType = secret.ContentType
+				record.modified = now
+				candidate := cloneItemMap(c.server.items)
+				candidate[record.path] = record
+				persisted, err := c.server.persistCandidateLocked(candidate, record.path, secret.Value)
+				if persisted {
+					c.server.items = candidate
+				}
+				if err != nil {
+					return "", "/", dbus.MakeFailedError(err)
+				}
+				return record.path, "/", nil
 			}
 		}
 	}
 
-	path := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/secrets/collection/login/%d", c.server.nextItem))
-	c.server.nextItem++
+	path := dbus.ObjectPath(fmt.Sprintf("%s/%d", c.path, c.server.nextItem))
 	record := &itemRecord{
-		path: path, label: label, attributes: attributes,
-		secret: secret, created: now, modified: now,
+		path: path, collectionPath: c.path, collectionLabel: c.label,
+		label: label, attributes: attributes,
+		parameters: secret.Parameters, contentType: secret.ContentType, created: now, modified: now,
 	}
-	c.server.items[path] = record
-	if c.server.conn != nil {
-		item := &itemObject{server: c.server, path: path}
-		if err := exportObject(c.server.conn, item, path, itemInterface); err != nil {
-			return "", "/", dbus.MakeFailedError(err)
+	candidate := cloneItemMap(c.server.items)
+	candidate[path] = record
+	persisted, err := c.server.persistCandidateLocked(candidate, path, secret.Value)
+	if persisted {
+		c.server.items = candidate
+		c.server.nextItem++
+		if c.server.conn != nil {
+			item := &itemObject{server: c.server, path: path}
+			if exportErr := exportObject(c.server.conn, item, path, itemInterface); exportErr != nil {
+				return "", "/", dbus.MakeFailedError(exportErr)
+			}
 		}
+	}
+	if err != nil {
+		return "", "/", dbus.MakeFailedError(err)
 	}
 	return path, "/", nil
 }
 
 func (c *collectionObject) SearchItems(attributes map[string]string) ([]dbus.ObjectPath, *dbus.Error) {
+	if err := c.server.ensureLoaded(); err != nil {
+		return nil, err
+	}
 	c.server.mu.RLock()
 	defer c.server.mu.RUnlock()
 
 	results := make([]dbus.ObjectPath, 0)
 	for path, item := range c.server.items {
-		if matchAttributes(item.attributes, attributes) {
+		if item.collectionPath == c.path && matchAttributes(item.attributes, attributes) {
 			results = append(results, path)
 		}
 	}
@@ -289,6 +500,9 @@ func (c *collectionObject) SearchItems(attributes map[string]string) ([]dbus.Obj
 }
 
 func (c *collectionObject) Get(interfaceName, propertyName string) (dbus.Variant, *dbus.Error) {
+	if err := c.server.ensureLoaded(); err != nil {
+		return dbus.MakeVariant(nil), err
+	}
 	c.server.mu.RLock()
 	defer c.server.mu.RUnlock()
 
@@ -299,8 +513,10 @@ func (c *collectionObject) Get(interfaceName, propertyName string) (dbus.Variant
 		return dbus.MakeVariant(false), nil
 	case "Items":
 		items := make([]dbus.ObjectPath, 0)
-		for path := range c.server.items {
-			items = append(items, path)
+		for path, item := range c.server.items {
+			if item.collectionPath == c.path {
+				items = append(items, path)
+			}
 		}
 		return dbus.MakeVariant(items), nil
 	case "Created":
@@ -313,11 +529,16 @@ func (c *collectionObject) Get(interfaceName, propertyName string) (dbus.Variant
 }
 
 func (c *collectionObject) GetAll(interfaceName string) (map[string]dbus.Variant, *dbus.Error) {
+	if err := c.server.ensureLoaded(); err != nil {
+		return nil, err
+	}
 	c.server.mu.RLock()
 	defer c.server.mu.RUnlock()
 	items := make([]dbus.ObjectPath, 0)
-	for path := range c.server.items {
-		items = append(items, path)
+	for path, item := range c.server.items {
+		if item.collectionPath == c.path {
+			items = append(items, path)
+		}
 	}
 	return map[string]dbus.Variant{
 		"Label":    dbus.MakeVariant(c.label),
@@ -336,9 +557,36 @@ func (c *collectionObject) Set(interfaceName, propertyName string, value dbus.Va
 	if !ok {
 		return dbus.MakeFailedError(errors.New("label must be a string"))
 	}
+	if err := c.server.ensureLoaded(); err != nil {
+		return err
+	}
+	c.server.persistMu.Lock()
+	defer c.server.persistMu.Unlock()
 	c.server.mu.Lock()
+	defer c.server.mu.Unlock()
+	candidate := cloneItemMap(c.server.items)
+	hasItems := false
+	for path, item := range candidate {
+		if item.collectionPath == c.path {
+			updated := cloneItemRecord(item)
+			updated.collectionLabel = label
+			candidate[path] = updated
+			hasItems = true
+		}
+	}
+	if !hasItems {
+		c.label = label
+		return nil
+	}
+	persisted, err := c.server.persistCandidateLocked(candidate, "", nil)
+	if persisted {
+		c.server.items = candidate
+		c.label = label
+	}
+	if err != nil {
+		return dbus.MakeFailedError(err)
+	}
 	c.label = label
-	c.server.mu.Unlock()
 	return nil
 }
 
@@ -348,23 +596,47 @@ type itemObject struct {
 }
 
 func (i *itemObject) GetSecret(session dbus.ObjectPath) (Secret, *dbus.Error) {
+	if err := i.server.ensureLoaded(); err != nil {
+		return Secret{}, err
+	}
 	i.server.mu.RLock()
 	defer i.server.mu.RUnlock()
 	record, ok := i.server.items[i.path]
 	if !ok {
 		return Secret{}, dbus.MakeFailedError(errors.New("item not found"))
 	}
-	return record.secret, nil
+	value, err := i.server.backend.GetSecret(record)
+	if err != nil {
+		clear(value)
+		return Secret{}, dbus.MakeFailedError(fmt.Errorf("read factotum secret for %s: %w", i.path, err))
+	}
+	return Secret{Session: session, Parameters: record.parameters, ContentType: record.contentType, Value: value}, nil
 }
 
 func (i *itemObject) Delete() (dbus.ObjectPath, *dbus.Error) {
+	if err := i.server.ensureLoaded(); err != nil {
+		return "/", err
+	}
+	i.server.persistMu.Lock()
+	defer i.server.persistMu.Unlock()
 	i.server.mu.Lock()
-	delete(i.server.items, i.path)
-	i.server.mu.Unlock()
+	defer i.server.mu.Unlock()
+	candidate := cloneItemMap(i.server.items)
+	delete(candidate, i.path)
+	persisted, err := i.server.persistCandidateLocked(candidate, "", nil)
+	if persisted {
+		i.server.items = candidate
+	}
+	if err != nil {
+		return "/", dbus.MakeFailedError(err)
+	}
 	return "/", nil
 }
 
 func (i *itemObject) Get(interfaceName, propertyName string) (dbus.Variant, *dbus.Error) {
+	if err := i.server.ensureLoaded(); err != nil {
+		return dbus.MakeVariant(nil), err
+	}
 	i.server.mu.RLock()
 	defer i.server.mu.RUnlock()
 	record, ok := i.server.items[i.path]
@@ -388,6 +660,9 @@ func (i *itemObject) Get(interfaceName, propertyName string) (dbus.Variant, *dbu
 }
 
 func (i *itemObject) GetAll(interfaceName string) (map[string]dbus.Variant, *dbus.Error) {
+	if err := i.server.ensureLoaded(); err != nil {
+		return nil, err
+	}
 	i.server.mu.RLock()
 	defer i.server.mu.RUnlock()
 	record, ok := i.server.items[i.path]
@@ -404,12 +679,18 @@ func (i *itemObject) GetAll(interfaceName string) (map[string]dbus.Variant, *dbu
 }
 
 func (i *itemObject) Set(interfaceName, propertyName string, value dbus.Variant) *dbus.Error {
+	if err := i.server.ensureLoaded(); err != nil {
+		return err
+	}
+	i.server.persistMu.Lock()
+	defer i.server.persistMu.Unlock()
 	i.server.mu.Lock()
 	defer i.server.mu.Unlock()
 	record, ok := i.server.items[i.path]
 	if !ok {
 		return dbus.MakeFailedError(errors.New("item not found"))
 	}
+	record = cloneItemRecord(record)
 	switch propertyName {
 	case "Label":
 		label, ok := value.Value().(string)
@@ -427,6 +708,15 @@ func (i *itemObject) Set(interfaceName, propertyName string, value dbus.Variant)
 		return dbus.MakeFailedError(fmt.Errorf("unknown or read-only property %s", propertyName))
 	}
 	record.modified = uint64(time.Now().Unix())
+	candidate := cloneItemMap(i.server.items)
+	candidate[i.path] = record
+	persisted, err := i.server.persistCandidateLocked(candidate, "", nil)
+	if persisted {
+		i.server.items = candidate
+	}
+	if err != nil {
+		return dbus.MakeFailedError(err)
+	}
 	return nil
 }
 
@@ -457,6 +747,24 @@ func matchAttributes(attributes, query map[string]string) bool {
 		}
 	}
 	return true
+}
+
+func cloneItemRecord(record *itemRecord) *itemRecord {
+	clone := *record
+	clone.parameters = append([]byte(nil), record.parameters...)
+	clone.attributes = make(map[string]string, len(record.attributes))
+	for key, value := range record.attributes {
+		clone.attributes[key] = value
+	}
+	return &clone
+}
+
+func cloneItemMap(items map[dbus.ObjectPath]*itemRecord) map[dbus.ObjectPath]*itemRecord {
+	cloned := make(map[dbus.ObjectPath]*itemRecord, len(items))
+	for path, record := range items {
+		cloned[path] = record
+	}
+	return cloned
 }
 
 func exportObject(conn *dbus.Conn, object any, path dbus.ObjectPath, iface string) error {
@@ -492,7 +800,7 @@ func run(debug bool) error {
 		return fmt.Errorf("failed to acquire D-Bus name %s", serviceName)
 	}
 
-	s := newServer()
+	s := newPersistentServer()
 	s.conn = conn
 	if err := exportObject(conn, s, servicePath, serviceInterface); err != nil {
 		return fmt.Errorf("export service: %w", err)
