@@ -9,8 +9,18 @@ import (
 	dbus "github.com/godbus/dbus/v5"
 )
 
+func openTestSession(t *testing.T, s *server) dbus.ObjectPath {
+	t.Helper()
+	_, path, err := s.OpenSession("plain", dbus.MakeVariant(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestCreateAndGetItem(t *testing.T) {
 	s := newServer()
+	session := openTestSession(t, s)
 	s.backend = &testKeyringBackend{}
 	collection := s.login
 	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
@@ -25,7 +35,7 @@ func TestCreateAndGetItem(t *testing.T) {
 		}),
 	}
 	secret := Secret{
-		Session:     "/org/freedesktop/secrets/session/0",
+		Session:     session,
 		Parameters:  []byte{},
 		Value:       []byte("secret"),
 		ContentType: "text/plain; charset=utf8",
@@ -51,7 +61,7 @@ func TestCreateAndGetItem(t *testing.T) {
 	}
 
 	item := &itemObject{server: s, path: path}
-	got, err := item.GetSecret("/org/freedesktop/secrets/session/0")
+	got, err := item.GetSecret(session)
 	if err != nil {
 		t.Fatalf("GetSecret: %v", err)
 	}
@@ -79,12 +89,13 @@ func TestCreateItemRejectsPlainSessionParameters(t *testing.T) {
 func TestSecretsAreReadFromBackendAndSurviveMetadataChanges(t *testing.T) {
 	backend := &testKeyringBackend{}
 	s := newServer()
+	session := openTestSession(t, s)
 	s.backend = backend
 	collection := s.login
 	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
 		t.Fatal(err)
 	}
-	path, _, err := collection.CreateItem(nil, Secret{Value: []byte("first")}, false)
+	path, _, err := collection.CreateItem(nil, Secret{Session: session, Value: []byte("first")}, false)
 	if err != nil {
 		t.Fatalf("CreateItem: %v", err)
 	}
@@ -92,7 +103,7 @@ func TestSecretsAreReadFromBackendAndSurviveMetadataChanges(t *testing.T) {
 	if err := item.Set(itemInterface, "Label", dbus.MakeVariant("updated")); err != nil {
 		t.Fatalf("Set label: %v", err)
 	}
-	secret, err := item.GetSecret("/org/freedesktop/secrets/session/0")
+	secret, err := item.GetSecret(session)
 	if err != nil || string(secret.Value) != "first" {
 		t.Fatalf("GetSecret after update = %q, %v", secret.Value, err)
 	}
@@ -103,10 +114,10 @@ func TestSecretsAreReadFromBackendAndSurviveMetadataChanges(t *testing.T) {
 		}
 	}
 	backend.getError = errors.New("factotum unavailable")
-	if _, err := item.GetSecret("/org/freedesktop/secrets/session/0"); err == nil {
+	if _, err := item.GetSecret(session); err == nil {
 		t.Fatal("GetSecret succeeded without Factotum")
 	}
-	if _, err := s.GetSecrets([]dbus.ObjectPath{path}, "/org/freedesktop/secrets/session/0"); err == nil {
+	if _, err := s.GetSecrets([]dbus.ObjectPath{path}, session); err == nil {
 		t.Fatal("GetSecrets succeeded without Factotum")
 	}
 }
@@ -126,11 +137,68 @@ func TestOpenSession(t *testing.T) {
 	if _, ok := s.sessions[path]; !ok {
 		t.Fatalf("OpenSession did not register session %q", path)
 	}
+	for _, input := range []dbus.Variant{dbus.MakeVariant("not empty"), dbus.MakeVariant(uint32(0))} {
+		if _, _, err := s.OpenSession("plain", input); err == nil || err.Name != "org.freedesktop.DBus.Error.InvalidArgs" {
+			t.Fatalf("OpenSession invalid input: %v", err)
+		}
+	}
+	if _, _, err := s.OpenSession("unknown", dbus.MakeVariant("")); err == nil || err.Name != "org.freedesktop.DBus.Error.NotSupported" {
+		t.Fatalf("OpenSession unknown algorithm: %v", err)
+	}
+}
+
+func TestSecretOperationsRequireLiveSession(t *testing.T) {
+	s := newServer()
+	backend := &testKeyringBackend{}
+	s.backend = backend
+	session := openTestSession(t, s)
+	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+		t.Fatal(err)
+	}
+	path, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("original")}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := &itemObject{server: s, path: path}
+	secrets, getErr := s.GetSecrets([]dbus.ObjectPath{path}, session)
+	if getErr != nil || string(secrets[path].Value) != "original" {
+		t.Fatalf("GetSecrets with valid session: %v", getErr)
+	}
+	clear(secrets[path].Value)
+	sessionObject := s.sessions[session]
+	if err := sessionObject.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sessionObject.Close(); err == nil || err.Name != "org.freedesktop.Secret.Error.NoSession" {
+		t.Fatalf("second Close: %v", err)
+	}
+	for _, invalid := range []dbus.ObjectPath{"/", "/missing", session} {
+		input := []byte("new")
+		_, _, createErr := s.login.CreateItem(nil, Secret{Session: invalid, Value: input}, false)
+		if createErr == nil || createErr.Name != "org.freedesktop.Secret.Error.NoSession" || !bytes.Equal(input, make([]byte, len(input))) {
+			t.Fatalf("CreateItem with invalid session: %v", createErr)
+		}
+		input = []byte("new")
+		setErr := item.SetSecret(Secret{Session: invalid, Value: input})
+		if setErr == nil || setErr.Name != "org.freedesktop.Secret.Error.NoSession" || !bytes.Equal(input, make([]byte, len(input))) {
+			t.Fatalf("SetSecret with invalid session: %v", setErr)
+		}
+		if _, getErr := item.GetSecret(invalid); getErr == nil || getErr.Name != "org.freedesktop.Secret.Error.NoSession" {
+			t.Fatalf("GetSecret with invalid session: %v", getErr)
+		}
+		if _, getErr := s.GetSecrets([]dbus.ObjectPath{path}, invalid); getErr == nil || getErr.Name != "org.freedesktop.Secret.Error.NoSession" {
+			t.Fatalf("GetSecrets with invalid session: %v", getErr)
+		}
+	}
+	if len(backend.records) != 1 || string(backend.secrets[path]) != "original" {
+		t.Fatal("invalid session modified stored items")
+	}
 }
 
 func TestLoginLifecycle(t *testing.T) {
 	backend := &testKeyringBackend{}
 	s := newServer()
+	session := openTestSession(t, s)
 	s.backend = backend
 	label, err := s.login.Get(collectionInterface, "Label")
 	if err != nil || label.Value() != "Login" {
@@ -148,7 +216,7 @@ func TestLoginLifecycle(t *testing.T) {
 	if backend.exists {
 		t.Fatal("renaming an empty collection created a secstore file")
 	}
-	path, _, err := s.login.CreateItem(nil, Secret{Value: []byte("secret"), ContentType: "text/plain; charset=utf8"}, false)
+	path, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("secret"), ContentType: "text/plain; charset=utf8"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +236,7 @@ func TestLoginLifecycle(t *testing.T) {
 	if len(backend.items) != 0 || len(backend.secrets) != 0 {
 		t.Fatal("lock left keys in Factotum")
 	}
-	if _, err := (&itemObject{server: s, path: path}).GetSecret("/session"); err == nil {
+	if _, err := (&itemObject{server: s, path: path}).GetSecret(session); err == nil {
 		t.Fatal("locked item returned its secret")
 	}
 	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
@@ -177,12 +245,12 @@ func TestLoginLifecycle(t *testing.T) {
 	if s.login.label != "Renamed" {
 		t.Fatalf("label after unlock = %q", s.login.label)
 	}
-	secret, err := (&itemObject{server: s, path: path}).GetSecret("/session")
+	secret, err := (&itemObject{server: s, path: path}).GetSecret(session)
 	if err != nil || string(secret.Value) != "secret" {
 		t.Fatalf("secret after unlock = %q, %v", secret.Value, err)
 	}
 	clear(secret.Value)
-	next, _, err := s.login.CreateItem(nil, Secret{Value: []byte("second")}, false)
+	next, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("second")}, false)
 	if err != nil || next != dbus.ObjectPath(string(loginCollectionPath)+"/1") {
 		t.Fatalf("next item = %s, %v", next, err)
 	}
@@ -225,6 +293,7 @@ func TestFixedDefaultAlias(t *testing.T) {
 func TestSetSecretAndDeleteCollection(t *testing.T) {
 	backend := &testKeyringBackend{}
 	s := newServer()
+	session := openTestSession(t, s)
 	s.backend = backend
 	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
 		t.Fatal(err)
@@ -232,14 +301,14 @@ func TestSetSecretAndDeleteCollection(t *testing.T) {
 	path, _, err := s.login.CreateItem(map[string]dbus.Variant{
 		itemInterface + ".Label":      dbus.MakeVariant("Account"),
 		itemInterface + ".Attributes": dbus.MakeVariant(map[string]string{"service": "example"}),
-	}, Secret{Value: []byte("old"), ContentType: "text/plain"}, false)
+	}, Secret{Session: session, Value: []byte("old"), ContentType: "text/plain"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	item := &itemObject{server: s, path: path}
 	before := cloneItemRecord(backend.items[path])
 	input := []byte{0, 1, 255}
-	if err := item.SetSecret(Secret{Value: input, ContentType: "application/octet-stream"}); err != nil {
+	if err := item.SetSecret(Secret{Session: session, Value: input, ContentType: "application/octet-stream"}); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(input, make([]byte, len(input))) {
@@ -251,7 +320,7 @@ func TestSetSecretAndDeleteCollection(t *testing.T) {
 	if _, _, err := s.Lock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
 		t.Fatal(err)
 	}
-	if err := item.SetSecret(Secret{Value: []byte("ignored")}); err == nil {
+	if err := item.SetSecret(Secret{Session: session, Value: []byte("ignored")}); err == nil {
 		t.Fatal("SetSecret accepted a locked item")
 	}
 	if _, err := s.login.Delete(); err == nil {
@@ -260,7 +329,7 @@ func TestSetSecretAndDeleteCollection(t *testing.T) {
 	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
 		t.Fatal(err)
 	}
-	secret, err := item.GetSecret("/session")
+	secret, err := item.GetSecret(session)
 	if err != nil || !bytes.Equal(secret.Value, []byte{0, 1, 255}) || secret.ContentType != "application/octet-stream" {
 		t.Fatalf("secret after reload = %v, %v", secret, err)
 	}
@@ -271,10 +340,10 @@ func TestSetSecretAndDeleteCollection(t *testing.T) {
 	if backend.exists || len(backend.records) != 0 || len(backend.items) != 0 || s.login.label != "Login" || s.login.created != 0 || s.login.modified != 0 {
 		t.Fatalf("collection was not reset: %+v", s.login)
 	}
-	if _, err := item.GetSecret("/session"); err == nil {
+	if _, err := item.GetSecret(session); err == nil {
 		t.Fatal("deleted item remains accessible")
 	}
-	newPath, _, err := s.login.CreateItem(nil, Secret{Value: []byte("new")}, false)
+	newPath, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("new")}, false)
 	if err != nil || newPath == path {
 		t.Fatalf("new item path = %q, err = %v", newPath, err)
 	}
@@ -301,11 +370,12 @@ func TestSetSecretRejectsParameters(t *testing.T) {
 func TestDeleteCollectionRemovalFailureLocksCollection(t *testing.T) {
 	backend := &testKeyringBackend{}
 	s := newServer()
+	session := openTestSession(t, s)
 	s.backend = backend
 	if _, _, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.login.CreateItem(nil, Secret{Value: []byte("value")}, false); err != nil {
+	if _, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("value")}, false); err != nil {
 		t.Fatal(err)
 	}
 	backend.removeError = errors.New("unavailable")
@@ -386,6 +456,18 @@ func TestDBusLoginLifecycle(t *testing.T) {
 		t.Fatalf("GetSecret after SetSecret: %v", err)
 	}
 	clear(secret.Value)
+	var closedSession dbus.ObjectPath
+	if err := service.Call(serviceInterface+".OpenSession", 0, "plain", dbus.MakeVariant("")).Store(&output, &closedSession); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Object(serviceName, closedSession).Call(sessionInterface+".Close", 0).Err; err != nil {
+		t.Fatal(err)
+	}
+	call := conn.Object(serviceName, path).Call(itemInterface+".GetSecret", 0, closedSession)
+	dbusErr, ok := call.Err.(dbus.Error)
+	if !ok || dbusErr.Name != "org.freedesktop.Secret.Error.NoSession" {
+		t.Fatalf("GetSecret after Close: %v", call.Err)
+	}
 	if err := service.Call(serviceInterface+".Lock", 0, []dbus.ObjectPath{loginCollectionPath}).Store(&unlocked, &prompt); err != nil {
 		t.Fatal(err)
 	}
