@@ -447,6 +447,112 @@ func TestLockCancelsWritePrompt(t *testing.T) {
 	}
 }
 
+func TestPendingLockRejectsWrites(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(*server, dbus.ObjectPath, dbus.ObjectPath) *dbus.Error
+	}{
+		{"create item", func(s *server, session, _ dbus.ObjectPath) *dbus.Error {
+			_, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("secret")}, false, testSender)
+			return err
+		}},
+		{"delete collection", func(s *server, _, _ dbus.ObjectPath) *dbus.Error {
+			_, err := s.login.Delete(testSender)
+			return err
+		}},
+		{"rename collection", func(s *server, _, _ dbus.ObjectPath) *dbus.Error {
+			return s.login.Set(collectionInterface, "Label", dbus.MakeVariant("changed"), testSender)
+		}},
+		{"set secret", func(s *server, session, item dbus.ObjectPath) *dbus.Error {
+			return (&itemObject{server: s, path: item}).SetSecret(Secret{Session: session, Value: []byte("secret")}, testSender)
+		}},
+		{"delete item", func(s *server, _, item dbus.ObjectPath) *dbus.Error {
+			_, err := (&itemObject{server: s, path: item}).Delete(testSender)
+			return err
+		}},
+		{"set item property", func(s *server, _, item dbus.ObjectPath) *dbus.Error {
+			return (&itemObject{server: s, path: item}).Set(itemInterface, "Label", dbus.MakeVariant("changed"), testSender)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newServer()
+			s.backend = &testKeyringBackend{}
+			s.loaded = true
+			session := openTestSession(t, s)
+			item, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("original")}, false, testSender)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.pendingLocks = 1
+			err = tt.call(s, session, item)
+			if err == nil || err.Name != "org.freedesktop.Secret.Error.IsLocked" {
+				t.Fatalf("write while lock is pending: %v", err)
+			}
+		})
+	}
+}
+
+func TestPendingLocksTrackedUntilEachLockCompletes(t *testing.T) {
+	s := newServer()
+	s.backend = &testKeyringBackend{}
+	s.loaded = true
+	s.writeMu.Lock()
+	done := make(chan *dbus.Error, 2)
+	for range 2 {
+		go func() {
+			_, _, err := s.Lock([]dbus.ObjectPath{loginCollectionPath, defaultAliasPath})
+			done <- err
+		}()
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		s.mu.Lock()
+		pending := s.pendingLocks
+		s.mu.Unlock()
+		if pending == 2 {
+			break
+		}
+		select {
+		case <-deadline:
+			s.writeMu.Unlock()
+			t.Fatal("lock requests did not register before waiting for writeMu")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	s.writeMu.Unlock()
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-deadline:
+			t.Fatal("lock request did not complete")
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingLocks != 0 || s.loaded {
+		t.Fatalf("pending locks = %d, loaded = %v", s.pendingLocks, s.loaded)
+	}
+}
+
+func TestWritePromptDoesNotStartWhileLockPending(t *testing.T) {
+	s := newServer()
+	s.pendingLocks = 1
+	s.pinentry = func(_, _, _ string) (string, error) {
+		t.Error("pinentry started while a lock was pending")
+		return "", nil
+	}
+	s.mu.Lock()
+	_, err := s.requestWritePIN("description", "prompt")
+	s.mu.Unlock()
+	if !errors.Is(err, errPromptDismissed) {
+		t.Fatalf("requestWritePIN error = %v, want prompt dismissed", err)
+	}
+}
+
 func TestCreateAndGetItem(t *testing.T) {
 	s := newServer()
 	session := openTestSession(t, s)

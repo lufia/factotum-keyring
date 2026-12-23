@@ -75,6 +75,7 @@ type server struct {
 	stop           chan struct{}
 	stopOnce       sync.Once
 	writeCancel    chan struct{}
+	pendingLocks   int
 	writeGuard     func() error
 	writeOperation writeOperation
 	backend        keyringBackend
@@ -127,6 +128,9 @@ func newPersistentServer() *server {
 }
 
 func (s *server) requestWritePIN(description, prompt string) (string, error) {
+	if s.pendingLocks != 0 {
+		return "", errPromptDismissed
+	}
 	operation := s.writeOperation
 	cancel := s.writeCancel
 	s.mu.Unlock()
@@ -400,10 +404,20 @@ func (s *server) validateSession(path dbus.ObjectPath, sender dbus.Sender) *dbus
 	return nil
 }
 
+func (s *server) checkPendingLock() *dbus.Error {
+	if s.pendingLocks != 0 {
+		return &dbus.Error{Name: "org.freedesktop.Secret.Error.IsLocked", Body: []any{"collection is being locked"}}
+	}
+	return nil
+}
+
 func (s *server) Lock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
 	s.mu.Lock()
+	pending := false
 	for _, path := range paths {
 		if path == loginCollectionPath || path == defaultAliasPath || strings.HasPrefix(string(path), string(loginCollectionPath)+"/") {
+			s.pendingLocks++
+			pending = true
 			s.cancelUnlockFlowLocked()
 			if s.writeCancel != nil {
 				select {
@@ -420,6 +434,9 @@ func (s *server) Lock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPa
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if pending {
+		defer func() { s.pendingLocks-- }()
+	}
 	if !s.loaded {
 		result := []dbus.ObjectPath{}
 		for _, path := range paths {
@@ -657,6 +674,9 @@ func (c *collectionObject) Delete(sender dbus.Sender) (dbus.ObjectPath, *dbus.Er
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkPendingLock(); err != nil {
+		return "/", err
+	}
 	restoreOperation := s.beginWriteOperation("Delete collection", sender)
 	defer restoreOperation()
 	restoreGuard := s.setWriteGuard(s.senderWriteGuard(sender))
@@ -728,6 +748,9 @@ func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkPendingLock(); err != nil {
+		return "", "/", err
+	}
 	if err := s.validateSession(secret.Session, sender); err != nil {
 		return "", "/", err
 	}
@@ -878,6 +901,9 @@ func (c *collectionObject) Set(interfaceName, propertyName string, value dbus.Va
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkPendingLock(); err != nil {
+		return err
+	}
 	restoreOperation := s.beginWriteOperation("Rename collection", sender)
 	defer restoreOperation()
 	restoreGuard := s.setWriteGuard(s.senderWriteGuard(sender))
@@ -912,6 +938,9 @@ func (i *itemObject) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkPendingLock(); err != nil {
+		return err
+	}
 	restoreOperation := s.beginWriteOperation("Update item secret", sender)
 	defer restoreOperation()
 	if err := s.validateSession(secret.Session, sender); err != nil {
@@ -986,6 +1015,9 @@ func (i *itemObject) Delete(sender dbus.Sender) (dbus.ObjectPath, *dbus.Error) {
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkPendingLock(); err != nil {
+		return "/", err
+	}
 	restoreOperation := s.beginWriteOperation("Delete item", sender)
 	defer restoreOperation()
 	restoreGuard := s.setWriteGuard(s.senderWriteGuard(sender))
@@ -1064,6 +1096,9 @@ func (i *itemObject) Set(interfaceName, propertyName string, value dbus.Variant,
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkPendingLock(); err != nil {
+		return err
+	}
 	operationName := "Update item"
 	if propertyName == "Label" {
 		operationName = "Rename item"
