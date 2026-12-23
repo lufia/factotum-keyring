@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -56,8 +57,202 @@ type writePromptTestBackend struct {
 	secstore *secstoreBackend
 }
 
+type writeOperationTestBackend struct {
+	*testKeyringBackend
+	server     *server
+	operations []string
+}
+
+type writeGuardTestBackend struct {
+	*testKeyringBackend
+	beforeWrite func() error
+}
+
+func (b *writeOperationTestBackend) Save(metadata collectionMetadata, records []*storedRecord) error {
+	b.operations = append(b.operations, b.server.writeOperation.name)
+	return b.testKeyringBackend.Save(metadata, records)
+}
+
+func (b *writeGuardTestBackend) Save(metadata collectionMetadata, records []*storedRecord) error {
+	if b.beforeWrite != nil {
+		if err := b.beforeWrite(); err != nil {
+			return err
+		}
+	}
+	return b.testKeyringBackend.Save(metadata, records)
+}
+
+func (b *writeGuardTestBackend) Remove() error {
+	if b.beforeWrite != nil {
+		if err := b.beforeWrite(); err != nil {
+			return err
+		}
+	}
+	return b.testKeyringBackend.Remove()
+}
+
 func (b *writePromptTestBackend) Save(metadata collectionMetadata, records []*storedRecord) error {
 	return b.secstore.Save(metadata, records)
+}
+
+func TestCreateItemWritePromptDistinguishesCreateAndReplace(t *testing.T) {
+	s := newServer()
+	backend := &writeOperationTestBackend{testKeyringBackend: &testKeyringBackend{}, server: s}
+	s.backend = backend
+	s.loaded = true
+	session := openTestSession(t, s)
+	properties := map[string]dbus.Variant{
+		itemInterface + ".Attributes": dbus.MakeVariant(map[string]string{"service": "example"}),
+	}
+
+	if _, _, err := s.login.CreateItem(properties, Secret{Session: session, Value: []byte("first")}, true, testSender); err != nil {
+		t.Fatalf("create item: %v", err)
+	}
+	if _, _, err := s.login.CreateItem(properties, Secret{Session: session, Value: []byte("second")}, true, testSender); err != nil {
+		t.Fatalf("replace item: %v", err)
+	}
+	want := []string{"Create item", "Replace item"}
+	if !reflect.DeepEqual(backend.operations, want) {
+		t.Fatalf("write operations = %v, want %v", backend.operations, want)
+	}
+}
+
+func TestWriteRequesterAndSenderGuard(t *testing.T) {
+	if os.Getenv("KEYRING_DBUS_INTEGRATION_TEST") != "1" {
+		t.Skip("requires an isolated D-Bus session")
+	}
+	serverConn, err := dbus.SessionBus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConn, err := dbus.ConnectSessionBus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientConn.Close()
+
+	const clientName = "org.example.FactotumKeyringPromptTest"
+	reply, err := clientConn.RequestName(clientName, dbus.NameFlagDoNotQueue)
+	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("request test client name: %v, %v", reply, err)
+	}
+	var sender string
+	if err := serverConn.BusObject().Call("org.freedesktop.DBus.GetNameOwner", 0, clientName).Store(&sender); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newServer()
+	s.conn = serverConn
+	requester := s.writeRequester(dbus.Sender(sender))
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(requester, fmt.Sprintf("%q", filepath.Base(executable))) {
+		t.Fatalf("write requester = %q, want executable name %q", requester, filepath.Base(executable))
+	}
+
+	guard := s.senderWriteGuard(dbus.Sender(sender))
+	if err := guard(); err != nil {
+		t.Fatalf("guard for connected client: %v", err)
+	}
+	if err := clientConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := guard(); err == nil {
+		t.Fatal("guard accepted a disconnected client")
+	}
+}
+
+func TestMutationsAbortWhenRequesterDisconnectsBeforeWrite(t *testing.T) {
+	if os.Getenv("KEYRING_DBUS_INTEGRATION_TEST") != "1" {
+		t.Skip("requires an isolated D-Bus session")
+	}
+	serverConn, err := dbus.SessionBus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index, mutate := range []struct {
+		name string
+		call func(*server, dbus.Sender) *dbus.Error
+	}{
+		{
+			name: "delete item",
+			call: func(s *server, sender dbus.Sender) *dbus.Error {
+				_, err := (&itemObject{server: s, path: loginCollectionPath + "/0"}).Delete(sender)
+				return err
+			},
+		},
+		{
+			name: "delete collection",
+			call: func(s *server, sender dbus.Sender) *dbus.Error {
+				_, err := s.login.Delete(sender)
+				return err
+			},
+		},
+		{
+			name: "set item label",
+			call: func(s *server, sender dbus.Sender) *dbus.Error {
+				return (&itemObject{server: s, path: loginCollectionPath + "/0"}).Set(itemInterface, "Label", dbus.MakeVariant("changed"), sender)
+			},
+		},
+		{
+			name: "set collection label",
+			call: func(s *server, sender dbus.Sender) *dbus.Error {
+				return s.login.Set(collectionInterface, "Label", dbus.MakeVariant("changed"), sender)
+			},
+		},
+	} {
+		t.Run(mutate.name, func(t *testing.T) {
+			clientConn, err := dbus.ConnectSessionBus()
+			if err != nil {
+				t.Fatal(err)
+			}
+			clientName := fmt.Sprintf("org.example.FactotumKeyringGuardTest%d", index)
+			reply, err := clientConn.RequestName(clientName, dbus.NameFlagDoNotQueue)
+			if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+				t.Fatalf("request test client name: %v, %v", reply, err)
+			}
+			var sender string
+			if err := serverConn.BusObject().Call("org.freedesktop.DBus.GetNameOwner", 0, clientName).Store(&sender); err != nil {
+				clientConn.Close()
+				t.Fatal(err)
+			}
+
+			backend := &writeGuardTestBackend{testKeyringBackend: &testKeyringBackend{}}
+			s := newServer()
+			s.conn = serverConn
+			s.backend = backend
+			s.loaded, s.exists = true, true
+			record := &storedRecord{itemRecord: &itemRecord{
+				path:           loginCollectionPath + "/0",
+				collectionPath: loginCollectionPath,
+				label:          "original",
+				attributes:     map[string]string{"service": "test"},
+			}, value: []byte("secret")}
+			if err := backend.Apply([]*storedRecord{record}); err != nil {
+				clientConn.Close()
+				t.Fatal(err)
+			}
+			if err := backend.testKeyringBackend.Save(collectionMetadata{label: "Login"}, []*storedRecord{record}); err != nil {
+				clientConn.Close()
+				t.Fatal(err)
+			}
+			backend.beforeWrite = func() error {
+				if err := clientConn.Close(); err != nil {
+					return err
+				}
+				return s.writeGuard()
+			}
+
+			if err := mutate.call(s, dbus.Sender(sender)); err == nil {
+				t.Fatal("mutation succeeded after its requester disconnected")
+			}
+			if len(backend.records) != 1 || string(backend.records[0].value) != "secret" {
+				t.Fatalf("stored records changed after requester disconnect: %#v", backend.records)
+			}
+		})
+	}
 }
 
 func TestClientDisconnectDuringWritePrompt(t *testing.T) {
@@ -72,7 +267,13 @@ func TestClientDisconnectDuringWritePrompt(t *testing.T) {
 	s.loaded = true
 	session := openTestSession(t, s)
 	started, resume := make(chan struct{}), make(chan struct{})
-	s.pinentry = func(_, _, _ string) (string, error) {
+	s.pinentry = func(title, description, _ string) (string, error) {
+		if title != "Authorize Create item" {
+			t.Errorf("pinentry title = %q, want %q", title, "Authorize Create item")
+		}
+		if !strings.Contains(description, "Create item requested by the login keyring") {
+			t.Errorf("pinentry description = %q, want operation and requester", description)
+		}
 		close(started)
 		<-resume
 		return "test password", nil
@@ -464,7 +665,7 @@ func TestSecretsAreReadFromBackendAndSurviveMetadataChanges(t *testing.T) {
 		t.Fatalf("CreateItem: %v", err)
 	}
 	item := &itemObject{server: s, path: path}
-	if err := item.Set(itemInterface, "Label", dbus.MakeVariant("updated")); err != nil {
+	if err := item.Set(itemInterface, "Label", dbus.MakeVariant("updated"), testSender); err != nil {
 		t.Fatalf("Set label: %v", err)
 	}
 	secret, err := item.GetSecret(session, testSender)
@@ -735,7 +936,7 @@ func TestLoginLifecycle(t *testing.T) {
 	if backend.exists {
 		t.Fatal("unlock created a secstore file")
 	}
-	if err := s.login.Set(collectionInterface, "Label", dbus.MakeVariant("Work")); err != nil {
+	if err := s.login.Set(collectionInterface, "Label", dbus.MakeVariant("Work"), testSender); err != nil {
 		t.Fatal(err)
 	}
 	if backend.exists {
@@ -749,7 +950,7 @@ func TestLoginLifecycle(t *testing.T) {
 		t.Fatalf("incorrect collection metadata: %+v", backend.metadata)
 	}
 	applies := backend.applies
-	if err := s.login.Set(collectionInterface, "Label", dbus.MakeVariant("Renamed")); err != nil {
+	if err := s.login.Set(collectionInterface, "Label", dbus.MakeVariant("Renamed"), testSender); err != nil {
 		t.Fatal(err)
 	}
 	if backend.applies != applies || backend.metadata.label != "Renamed" {
@@ -783,10 +984,10 @@ func TestLoginLifecycle(t *testing.T) {
 
 func TestCreateCollectionRejectsAdditionalCollections(t *testing.T) {
 	s := newServer()
-	if _, _, err := s.CreateCollection(nil, ""); err == nil {
+	if _, _, err := s.CreateCollection(nil, "", testSender); err == nil {
 		t.Fatal("CreateCollection accepted an additional collection")
 	}
-	path, _, err := s.CreateCollection(nil, "default")
+	path, _, err := s.CreateCollection(nil, "default", testSender)
 	if err != nil || path != loginCollectionPath {
 		t.Fatalf("default collection = %s, %v", path, err)
 	}
@@ -848,7 +1049,7 @@ func TestSetSecretAndDeleteCollection(t *testing.T) {
 	if err := item.SetSecret(Secret{Session: session, Value: []byte("ignored")}, testSender); err == nil {
 		t.Fatal("SetSecret accepted a locked item")
 	}
-	if _, err := s.login.Delete(); err == nil {
+	if _, err := s.login.Delete(testSender); err == nil {
 		t.Fatal("Delete accepted a locked collection")
 	}
 	if err := unlockTestServer(s); err != nil {
@@ -859,7 +1060,7 @@ func TestSetSecretAndDeleteCollection(t *testing.T) {
 		t.Fatalf("secret after reload = %v, %v", secret, err)
 	}
 	clear(secret.Value)
-	if _, err := s.login.Delete(); err != nil {
+	if _, err := s.login.Delete(testSender); err != nil {
 		t.Fatal(err)
 	}
 	if backend.exists || len(backend.records) != 0 || len(backend.items) != 0 || s.login.label != "Login" || s.login.created != 0 || s.login.modified != 0 {
@@ -904,7 +1105,7 @@ func TestDeleteCollectionRemovalFailureLocksCollection(t *testing.T) {
 		t.Fatal(err)
 	}
 	backend.removeError = errors.New("unavailable")
-	if _, err := s.login.Delete(); err == nil {
+	if _, err := s.login.Delete(testSender); err == nil {
 		t.Fatal("Delete ignored secstore removal failure")
 	}
 	if s.loaded || len(backend.items) != 0 || !backend.exists {

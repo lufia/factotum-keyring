@@ -681,7 +681,7 @@ func TestPersistentServerIntegration(t *testing.T) {
 		t.Fatal("input buffer was not erased")
 	}
 	item := &itemObject{server: s, path: path}
-	if callErr := item.Set(itemInterface, "Label", dbus.MakeVariant("updated")); callErr != nil {
+	if callErr := item.Set(itemInterface, "Label", dbus.MakeVariant("updated"), testSender); callErr != nil {
 		t.Fatalf("Set label: %v", callErr)
 	}
 	if callErr := item.SetSecret(Secret{Session: session, Value: []byte{2, 3, 0xff}, ContentType: "application/octet-stream"}, testSender); callErr != nil {
@@ -702,7 +702,7 @@ func TestPersistentServerIntegration(t *testing.T) {
 	if !bytes.Equal(result.Value, []byte{2, 3, 0xff}) {
 		t.Fatalf("unexpected secret after restart: %x", result.Value)
 	}
-	if _, callErr := restarted.login.Delete(); callErr != nil {
+	if _, callErr := restarted.login.Delete(testSender); callErr != nil {
 		t.Fatalf("Delete collection: %v", callErr)
 	}
 	verificationBackend := openSecstoreIntegrationBackend(t)
