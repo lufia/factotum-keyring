@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -276,6 +278,72 @@ func TestFactotumRPCPasswordResponse(t *testing.T) {
 			t.Fatalf("factotumRPC(%q) did not erase its reply buffer", test.response)
 		}
 		clear(got)
+	}
+}
+
+func TestValidateFactotumNamespace(t *testing.T) {
+	namespace := t.TempDir()
+	if err := os.Chmod(namespace, 0700); err != nil {
+		t.Fatal(err)
+	}
+	socketPath := filepath.Join(namespace, "factotum")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	if err := validateFactotumNamespace(namespace); err != nil {
+		t.Fatalf("validate private namespace: %v", err)
+	}
+
+	if err := os.Chmod(namespace, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateFactotumNamespace(namespace); err == nil {
+		t.Fatal("accepted namespace with group/other permissions")
+	}
+	if err := os.Chmod(namespace, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(socketPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(socketPath, []byte("not a socket"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateFactotumNamespace(namespace); err == nil {
+		t.Fatal("accepted regular file as factotum socket")
+	}
+
+	target := socketPath
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	realSocket := filepath.Join(t.TempDir(), "factotum")
+	realListener, err := net.Listen("unix", realSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer realListener.Close()
+	if err := os.Symlink(realSocket, socketPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateFactotumNamespace(namespace); err == nil {
+		t.Fatal("accepted symlink as factotum socket")
+	}
+}
+
+func TestValidateFactotumNamespaceRejectsSymlink(t *testing.T) {
+	realNamespace := t.TempDir()
+
+	linkedNamespace := filepath.Join(t.TempDir(), "namespace")
+	if err := os.Symlink(realNamespace, linkedNamespace); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateFactotumNamespace(linkedNamespace); err == nil {
+		t.Fatal("accepted symlink as factotum namespace")
 	}
 }
 

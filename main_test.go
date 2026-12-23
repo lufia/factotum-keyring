@@ -90,8 +90,9 @@ func TestClientDisconnectDuringWritePrompt(t *testing.T) {
 	disconnected := make(chan error, 1)
 	go func() {
 		disconnected <- s.handleNameOwnerChanged(&dbus.Signal{
-			Name: "org.freedesktop.DBus.NameOwnerChanged",
-			Body: []any{string(testSender), string(testSender), ""},
+			Name:   "org.freedesktop.DBus.NameOwnerChanged",
+			Sender: "org.freedesktop.DBus",
+			Body:   []any{string(testSender), string(testSender), ""},
 		})
 	}()
 	select {
@@ -605,8 +606,9 @@ func TestSessionOwnerEnforcementAndDisconnectCleanup(t *testing.T) {
 	}
 
 	signal := &dbus.Signal{
-		Name: "org.freedesktop.DBus.NameOwnerChanged",
-		Body: []any{string(otherSender), string(otherSender), ""},
+		Name:   "org.freedesktop.DBus.NameOwnerChanged",
+		Sender: "org.freedesktop.DBus",
+		Body:   []any{string(otherSender), string(otherSender), ""},
 	}
 	if err := s.handleNameOwnerChanged(signal); err != nil {
 		t.Fatal(err)
@@ -626,18 +628,95 @@ func TestHandleNameOwnerChangedIgnoresUnrelatedSignals(t *testing.T) {
 	for _, signal := range []*dbus.Signal{
 		nil,
 		{Name: "org.freedesktop.DBus.NameAcquired", Body: []any{":1.2"}},
+		{Name: "org.freedesktop.DBus.NameOwnerChanged", Sender: ":1.2", Body: []any{":1.2", ":1.2", ""}},
 	} {
 		if err := s.handleNameOwnerChanged(signal); err != nil {
 			t.Errorf("handleNameOwnerChanged(%#v) = %v, want nil", signal, err)
 		}
 		for _, signal := range []*dbus.Signal{
-			{Name: "org.freedesktop.DBus.NameOwnerChanged", Body: []any{":1.2"}},
-			{Name: "org.freedesktop.DBus.NameOwnerChanged", Body: []any{":1.2", uint32(1), ""}},
+			{Name: "org.freedesktop.DBus.NameOwnerChanged", Sender: "org.freedesktop.DBus", Body: []any{":1.2"}},
+			{Name: "org.freedesktop.DBus.NameOwnerChanged", Sender: "org.freedesktop.DBus", Body: []any{":1.2", uint32(1), ""}},
 		} {
 			if err := s.handleNameOwnerChanged(signal); err == nil {
 				t.Errorf("handleNameOwnerChanged(%#v) accepted malformed signal", signal)
 			}
 		}
+	}
+}
+
+func TestHandleNameLost(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		signal *dbus.Signal
+		want   bool
+	}{
+		{
+			name:   "service",
+			signal: &dbus.Signal{Name: "org.freedesktop.DBus.NameLost", Sender: "org.freedesktop.DBus", Body: []any{serviceName}},
+			want:   true,
+		},
+		{
+			name:   "legacy",
+			signal: &dbus.Signal{Name: "org.freedesktop.DBus.NameLost", Sender: "org.freedesktop.DBus", Body: []any{legacyServiceName}},
+			want:   true,
+		},
+		{
+			name:   "forged sender",
+			signal: &dbus.Signal{Name: "org.freedesktop.DBus.NameLost", Sender: ":1.2", Body: []any{serviceName}},
+		},
+		{
+			name:   "other name",
+			signal: &dbus.Signal{Name: "org.freedesktop.DBus.NameLost", Sender: "org.freedesktop.DBus", Body: []any{"org.example.Other"}},
+		},
+		{
+			name:   "malformed",
+			signal: &dbus.Signal{Name: "org.freedesktop.DBus.NameLost", Sender: "org.freedesktop.DBus", Body: []any{}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := handleNameLost(test.signal); got != test.want {
+				t.Fatalf("handleNameLost(%#v) = %v, want %v", test.signal, got, test.want)
+			}
+		})
+	}
+}
+
+func TestStopServerClosesStopChannel(t *testing.T) {
+	s := newServer()
+	s.stopServer()
+	s.stopServer()
+	select {
+	case <-s.stop:
+	default:
+		t.Fatal("stopServer did not close the stop channel")
+	}
+}
+
+func TestUnknownPropertyVariantsDoNotContainNilVariant(t *testing.T) {
+	s := newServer()
+	value, err := s.Get(serviceInterface, "Unknown")
+	if err == nil {
+		t.Fatal("unknown service property unexpectedly succeeded")
+	}
+	if value.Value() != nil {
+		t.Fatalf("unknown service property variant = %#v, want empty variant", value)
+	}
+
+	value, err = s.login.Get(collectionInterface, "Unknown")
+	if err == nil {
+		t.Fatal("unknown collection property unexpectedly succeeded")
+	}
+	if value.Value() != nil {
+		t.Fatalf("unknown collection property variant = %#v, want empty variant", value)
+	}
+
+	item := &itemObject{server: s, path: "/org/freedesktop/secrets/collection/login/1"}
+	value, err = item.Get(itemInterface, "Unknown")
+	if err == nil {
+		t.Fatal("unknown item property unexpectedly succeeded")
+	}
+	if value.Value() != nil {
+		t.Fatalf("unknown item property variant = %#v, want empty variant", value)
 	}
 }
 

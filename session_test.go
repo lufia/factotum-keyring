@@ -76,8 +76,9 @@ func TestDHSessionDisconnectClearsKey(t *testing.T) {
 	}
 	key := s.sessions[path].key
 	if err := s.handleNameOwnerChanged(&dbus.Signal{
-		Name: "org.freedesktop.DBus.NameOwnerChanged",
-		Body: []any{string(testSender), string(testSender), ""},
+		Name:   "org.freedesktop.DBus.NameOwnerChanged",
+		Sender: "org.freedesktop.DBus",
+		Body:   []any{string(testSender), string(testSender), ""},
 	}); err != nil {
 		t.Fatal(err)
 	}

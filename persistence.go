@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/user"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,7 +64,11 @@ func mountFactotum() (*client.Fsys, error) {
 	if err != nil {
 		return nil, fmt.Errorf("determine factotum user: %w", err)
 	}
-	conn, err := client.DialService("factotum")
+	namespace := client.Namespace()
+	if err := validateFactotumNamespace(namespace); err != nil {
+		return nil, err
+	}
+	conn, err := client.Dial("unix", filepath.Join(namespace, "factotum"))
 	if err != nil {
 		return nil, err
 	}
@@ -77,6 +82,58 @@ func mountFactotum() (*client.Fsys, error) {
 		return nil, err
 	}
 	return fs, nil
+}
+
+func validateFactotumNamespace(namespace string) error {
+	info, err := os.Lstat(namespace)
+	if err != nil {
+		return fmt.Errorf("inspect factotum namespace %q: %w", namespace, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refuse factotum namespace symlink %q", namespace)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("factotum namespace %q is not a directory", namespace)
+	}
+	if err := validateOwnedNamespaceMode(namespace, info); err != nil {
+		return fmt.Errorf("unsafe factotum namespace %q: %w", namespace, err)
+	}
+
+	socketPath := filepath.Join(namespace, "factotum")
+	socketInfo, err := os.Lstat(socketPath)
+	if err != nil {
+		return fmt.Errorf("inspect factotum socket %q: %w", socketPath, err)
+	}
+	if socketInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refuse factotum socket symlink %q", socketPath)
+	}
+	if socketInfo.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("factotum service %q is not a Unix socket", socketPath)
+	}
+	if err := validateOwned(socketPath, socketInfo); err != nil {
+		return fmt.Errorf("unsafe factotum socket %q: %w", socketPath, err)
+	}
+	return nil
+}
+
+func validateOwnedPrivateMode(path string, info os.FileInfo) error {
+	if err := validateOwned(path, info); err != nil {
+		return err
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		return fmt.Errorf("%s permissions are %04o, not private", path, info.Mode().Perm())
+	}
+	return nil
+}
+
+func validateOwnedNamespaceMode(path string, info os.FileInfo) error {
+	if err := validateOwnedPrivateMode(path, info); err != nil {
+		return err
+	}
+	if info.Mode().Perm() != 0700 {
+		return fmt.Errorf("%s permissions are %04o, want 0700", path, info.Mode().Perm())
+	}
+	return nil
 }
 
 func (secstoreBackend) GetSecret(record *itemRecord) (value []byte, err error) {
