@@ -681,6 +681,45 @@ func TestHandleNameLost(t *testing.T) {
 	}
 }
 
+func TestStopServerClosesStopChannel(t *testing.T) {
+	s := newServer()
+	s.stopServer()
+	s.stopServer()
+	select {
+	case <-s.stop:
+	default:
+		t.Fatal("stopServer did not close the stop channel")
+	}
+}
+
+func TestUnknownPropertyVariantsDoNotContainNilVariant(t *testing.T) {
+	s := newServer()
+	value, err := s.Get(serviceInterface, "Unknown")
+	if err == nil {
+		t.Fatal("unknown service property unexpectedly succeeded")
+	}
+	if value.Value() != nil {
+		t.Fatalf("unknown service property variant = %#v, want empty variant", value)
+	}
+
+	value, err = s.login.Get(collectionInterface, "Unknown")
+	if err == nil {
+		t.Fatal("unknown collection property unexpectedly succeeded")
+	}
+	if value.Value() != nil {
+		t.Fatalf("unknown collection property variant = %#v, want empty variant", value)
+	}
+
+	item := &itemObject{server: s, path: "/org/freedesktop/secrets/collection/login/1"}
+	value, err = item.Get(itemInterface, "Unknown")
+	if err == nil {
+		t.Fatal("unknown item property unexpectedly succeeded")
+	}
+	if value.Value() != nil {
+		t.Fatalf("unknown item property variant = %#v, want empty variant", value)
+	}
+}
+
 func TestLoginLifecycle(t *testing.T) {
 	backend := &testKeyringBackend{}
 	s := newServer()

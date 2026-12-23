@@ -66,6 +66,7 @@ type server struct {
 	// writeMu serializes mutations while mu is released for interactive prompts.
 	writeMu     sync.Mutex
 	stop        chan struct{}
+	stopOnce    sync.Once
 	writeGuard  func() error
 	backend     keyringBackend
 	loaded      bool
@@ -527,7 +528,7 @@ func (s *server) Get(interfaceName, propertyName string) (dbus.Variant, *dbus.Er
 	if interfaceName == legacyServiceInterface && propertyName == "Collections" {
 		return dbus.MakeVariant([]dbus.ObjectPath{}), nil
 	}
-	return dbus.MakeVariant(nil), dbus.MakeFailedError(fmt.Errorf("unknown property %s", propertyName))
+	return dbus.Variant{}, dbus.MakeFailedError(fmt.Errorf("unknown property %s", propertyName))
 }
 
 func (s *server) GetAll(interfaceName string) (map[string]dbus.Variant, *dbus.Error) {
@@ -738,12 +739,12 @@ func (c *collectionObject) Get(interfaceName, propertyName string) (dbus.Variant
 	}
 	properties, err := c.properties()
 	if err != nil {
-		return dbus.MakeVariant(nil), dbus.MakeFailedError(err)
+		return dbus.Variant{}, dbus.MakeFailedError(err)
 	}
 	if value, ok := properties[propertyName]; ok {
 		return value, nil
 	}
-	return dbus.MakeVariant(nil), dbus.MakeFailedError(fmt.Errorf("unknown property %s", propertyName))
+	return dbus.Variant{}, dbus.MakeFailedError(fmt.Errorf("unknown property %s", propertyName))
 }
 
 func (c *collectionObject) GetAll(interfaceName string) (map[string]dbus.Variant, *dbus.Error) {
@@ -921,12 +922,12 @@ func (i *itemObject) Get(interfaceName, propertyName string) (dbus.Variant, *dbu
 	defer i.server.mu.Unlock()
 	properties, err := i.properties()
 	if err != nil {
-		return dbus.MakeVariant(nil), dbus.MakeFailedError(err)
+		return dbus.Variant{}, dbus.MakeFailedError(err)
 	}
 	if value, ok := properties[propertyName]; ok {
 		return value, nil
 	}
-	return dbus.MakeVariant(nil), dbus.MakeFailedError(fmt.Errorf("property %s unavailable", propertyName))
+	return dbus.Variant{}, dbus.MakeFailedError(fmt.Errorf("property %s unavailable", propertyName))
 }
 
 func (i *itemObject) GetAll(interfaceName string) (map[string]dbus.Variant, *dbus.Error) {
@@ -1297,6 +1298,12 @@ func handleNameLost(signal *dbus.Signal) bool {
 	return ok && (name == serviceName || name == legacyServiceName)
 }
 
+func (s *server) stopServer() {
+	s.stopOnce.Do(func() {
+		close(s.stop)
+	})
+}
+
 func (s *server) handleNameOwnerChanged(signal *dbus.Signal) error {
 	if signal == nil || signal.Sender != "org.freedesktop.DBus" || signal.Name != "org.freedesktop.DBus.NameOwnerChanged" {
 		return nil
@@ -1443,7 +1450,7 @@ func run(debug bool) error {
 	for {
 		select {
 		case <-osSignals:
-			close(s.stop)
+			s.stopServer()
 			s.writeMu.Lock()
 			err := s.backend.Apply(nil)
 			s.closeBackend()
@@ -1454,9 +1461,18 @@ func run(debug bool) error {
 			return nil
 		case dbusSignal := <-dbusSignals:
 			if dbusSignal == nil {
-				continue
+				s.stopServer()
+				s.writeMu.Lock()
+				err := s.backend.Apply(nil)
+				s.closeBackend()
+				s.writeMu.Unlock()
+				if err != nil {
+					return fmt.Errorf("clear login keys after D-Bus disconnect: %w", err)
+				}
+				return nil
 			}
 			if handleNameLost(dbusSignal) {
+				s.stopServer()
 				s.writeMu.Lock()
 				err := s.backend.Apply(nil)
 				s.closeBackend()
