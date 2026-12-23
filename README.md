@@ -34,11 +34,12 @@ and resets it to an empty `login` collection. The `default` alias is fixed to
 The decrypted file starts with collection metadata (`label`, `ctime`, and
 `mtime`), followed by one `key` line per item. Each key has a collection ID and
 an item ID, and stores its label, `ctime`, `mtime`, and `mimetype`. Lookup
-attributes are stored as `attr='name=value'`; the secret bytes are Base64 in
-the private `!password` field. Attribute names containing `=` and fields
-containing line breaks cannot be represented and are rejected. The `mimetype`
-is quoted text, not Base64. Session parameters are not persisted. Existing
-`keyring` files are not migrated.
+attributes are stored as `attr='name=value'`, with `%` and `=` in names escaped
+as `%25` and `%3D`. The private `!password` field stores `text/*` secrets as
+UTF-8 text and other secrets as Base64. Text secrets containing NUL or line
+breaks, invalid UTF-8, and fields containing line breaks are rejected. The
+`mimetype` is quoted text, not Base64. Session parameters are not persisted.
+Earlier keyring formats are not migrated.
 
 Unlocking the login collection starts a Secret Service prompt. Calling its
 `Prompt` method asks the configured pinentry program for the secstore password;

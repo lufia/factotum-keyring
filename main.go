@@ -633,6 +633,9 @@ func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret
 		return "", "/", dbus.MakeFailedError(err)
 	}
 	defer clear(value)
+	if err := validateSecret(secret.ContentType, value); err != nil {
+		return "", "/", dbus.MakeFailedError(err)
+	}
 	items, err := s.listItems()
 	if err != nil {
 		return "", "/", dbus.MakeFailedError(err)
@@ -804,6 +807,9 @@ func (i *itemObject) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
 		return dbus.MakeFailedError(err)
 	}
 	defer clear(value)
+	if err := validateSecret(secret.ContentType, value); err != nil {
+		return dbus.MakeFailedError(err)
+	}
 	if !s.loaded {
 		return &dbus.Error{Name: "org.freedesktop.Secret.Error.IsLocked", Body: []any{"collection is locked"}}
 	}

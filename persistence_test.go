@@ -23,6 +23,9 @@ func TestKeyringRecordRoundTrip(t *testing.T) {
 			"username":     "alice",
 			"service":      "git.example.test",
 			"account type": "work=login",
+			"token=abc==":  "value=other",
+			"token%3D":     "percent",
+			"token":        "separate",
 		},
 		contentType: "application/octet-stream",
 		created:     123,
@@ -34,8 +37,8 @@ func TestKeyringRecordRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("serializeKeyring: %v", err)
 	}
-	if !bytes.Contains(encoded, []byte("attr='account type=work=login'")) {
-		t.Fatalf("serialized keyring does not quote attribute name and value: %s", encoded)
+	if !bytes.Contains(encoded, []byte("attr='account type=work=login'")) || !bytes.Contains(encoded, []byte("attr='token%3Dabc%3D%3D=value=other'")) {
+		t.Fatal("serialized keyring does not escape attribute names")
 	}
 	if bytes.Contains(encoded, []byte(" parameters=")) {
 		t.Fatal("serialized keyring contains session parameters")
@@ -66,18 +69,110 @@ func TestKeyringRecordRoundTrip(t *testing.T) {
 	}
 }
 
+func TestFactotumEncodedAttributeNames(t *testing.T) {
+	record := &storedRecord{itemRecord: &itemRecord{
+		path:           "/org/freedesktop/secrets/collection/login/1",
+		collectionPath: loginCollectionPath,
+		attributes:     map[string]string{"": "empty", "token=abc==": "value=other", "token%3D": "percent", "token": "separate"},
+	}, value: []byte("secret")}
+	line, err := formatFactotumRecord(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(line)
+	parsed, err := parseFactotumRecord(bytes.Clone(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(parsed.value)
+	items, err := parseFactotumList(bytes.Clone(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(parsed.attributes, record.attributes) || len(items) != 1 || !reflect.DeepEqual(items[0].attributes, record.attributes) {
+		t.Fatalf("attributes not preserved in record and Factotum list")
+	}
+	if !matchAttributes(items[0].attributes, map[string]string{"token=abc==": "value=other"}) {
+		t.Fatal("cannot search for an attribute containing equals signs")
+	}
+	bad := bytes.Replace(line, []byte("attr='token=separate'"), []byte("attr='token%ZZ=separate'"), 1)
+	if _, err := parseFactotumRecord(bad); err == nil {
+		t.Fatal("accepted invalid escaped attribute name")
+	}
+	duplicate := bytes.Replace(line, []byte("attr='token=separate'"), []byte("attr='token=separate' attr='token=other'"), 1)
+	if _, err := parseFactotumRecord(duplicate); err == nil {
+		t.Fatal("accepted duplicate attribute name")
+	}
+}
+
+func TestFactotumSecretEncoding(t *testing.T) {
+	tests := []struct {
+		name        string
+		contentType string
+		value       []byte
+		field       string
+		encoded     bool
+	}{
+		{"text", "text/plain; charset=utf-8", []byte("alice's password = 日本語"), "!password='alice''s password = 日本語'", false},
+		{"empty text", "text/plain", []byte{}, "!password=''", false},
+		{"long text", "text/plain", bytes.Repeat([]byte("x"), 1700), "!password='" + strings.Repeat("x", 1700) + "'", false},
+		{"binary", "application/octet-stream", []byte{0, 1, 0xff, '='}, "!password='AAH/PQ=='", true},
+		{"unspecified", "", []byte("hello"), "!password='aGVsbG8='", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			record := &storedRecord{itemRecord: &itemRecord{
+				path:        "/org/freedesktop/secrets/collection/login/1",
+				attributes:  map[string]string{},
+				contentType: tt.contentType,
+			}, value: tt.value}
+			line, err := formatFactotumRecord(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clear(line)
+			if !bytes.Contains(line, []byte(tt.field)) {
+				t.Fatal("secret does not use expected representation")
+			}
+			parsed, err := parseFactotumRecord(bytes.Clone(line))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clear(parsed.value)
+			if !bytes.Equal(parsed.value, tt.value) {
+				t.Fatal("secret did not round-trip through the record")
+			}
+			response := append([]byte("ok '' "), []byte(strings.TrimPrefix(tt.field, "!password="))...)
+			rpc := &testRPC{response: response}
+			output := make([]byte, maxFactotumRPC)
+			n, err := factotumRPC(rpc, []byte("read "), true, tt.encoded, output)
+			if err != nil || !bytes.Equal(output[:n], tt.value) {
+				t.Fatalf("secret did not round-trip through Factotum RPC: %v", err)
+			}
+			clear(output)
+		})
+	}
+	for _, value := range [][]byte{[]byte("line\nbreak"), []byte("line\rbreak"), {0}, {0xff}} {
+		record := &storedRecord{itemRecord: &itemRecord{
+			path: "/org/freedesktop/secrets/collection/login/1", contentType: "text/plain",
+		}, value: value}
+		if _, err := formatFactotumRecord(record); err == nil {
+			t.Fatal("accepted text that Factotum cannot safely store")
+		}
+	}
+}
+
 func TestFormatFactotumRecordRejectsUnsupportedFields(t *testing.T) {
 	record := &storedRecord{itemRecord: &itemRecord{
 		path:       "/org/freedesktop/secrets/collection/login/1",
-		attributes: map[string]string{"bad=name": "value"},
+		attributes: map[string]string{"name": "line\nbreak"},
 	}}
 	if _, err := formatFactotumRecord(record); err == nil {
-		t.Fatal("formatFactotumRecord accepted an attribute name containing '='")
-	}
-
-	record.attributes = map[string]string{"name": "line\nbreak"}
-	if _, err := formatFactotumRecord(record); err == nil {
 		t.Fatal("formatFactotumRecord accepted a line break")
+	}
+	record.attributes = map[string]string{"name\ninvalid": "value"}
+	if _, err := formatFactotumRecord(record); err == nil {
+		t.Fatal("formatFactotumRecord accepted a line break in an attribute name")
 	}
 	record.attributes = map[string]string{"username": "alice"}
 	record.contentType = "text/plain\ninvalid"
@@ -158,16 +253,18 @@ func TestFactotumRPCPasswordResponse(t *testing.T) {
 		response string
 		want     []byte
 		wantErr  bool
+		encoded  bool
 	}{
-		{response: "ok 'alice''s name' 'AAH/PQ=='", want: []byte{0, 1, 0xff, '='}},
-		{response: "ok '' ''", want: []byte{}},
-		{response: "ok 'user' 'bad!'", wantErr: true},
+		{response: "ok 'alice''s name' 'AAH/PQ=='", want: []byte{0, 1, 0xff, '='}, encoded: true},
+		{response: "ok '' ''", want: []byte{}, encoded: true},
+		{response: "ok 'user' 'alice''s password'", want: []byte("alice's password")},
+		{response: "ok 'user' 'bad!'", wantErr: true, encoded: true},
 		{response: "ok 'user' 'unterminated", wantErr: true},
 		{response: "needkey proto=pass", wantErr: true},
 	} {
 		rpc := &testRPC{response: []byte(test.response)}
 		got := make([]byte, maxFactotumRPC)
-		n, err := factotumRPC(rpc, []byte("read "), true, got)
+		n, err := factotumRPC(rpc, []byte("read "), true, test.encoded, got)
 		got = got[:n]
 		if (err != nil) != test.wantErr {
 			t.Fatalf("factotumRPC(%q) error = %v", test.response, err)
@@ -196,51 +293,61 @@ func TestFactotumIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ctl.Close()
-	id := fmt.Sprint(os.Getpid())
-	record := &storedRecord{itemRecord: &itemRecord{
-		path:           dbus.ObjectPath("/org/freedesktop/secrets/collection/login/" + id),
-		collectionPath: loginCollectionPath,
-		attributes:     map[string]string{"username": "Alice's name", "service": "example", "description": strings.Repeat("x", 700)},
-	}, value: []byte{0, 1, 0xff, '='}}
-	line, err := formatFactotumRecord(record)
-	if err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		name        string
+		contentType string
+		value       []byte
+	}{
+		{"binary", "application/octet-stream", []byte{0, 1, 0xff, '='}},
+		{"text", "text/plain; charset=utf-8", []byte("Alice's password = 日本語")},
 	}
-	line = append(line, '\n')
-	if _, err := ctl.Write(line); err != nil {
-		clear(line)
-		t.Fatal(err)
-	}
-	clear(line)
-	defer func() {
-		cmd := []byte("delkey proto=pass service=keyring collection=login id=" + id + "\n")
-		if _, err := ctl.Write(cmd); err != nil {
-			t.Errorf("remove test key: %v", err)
-		}
-	}()
-	value, err := (secstoreBackend{}).GetSecret(record.itemRecord)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer clear(value)
-	if !bytes.Equal(value, record.value) {
-		t.Fatalf("Factotum returned %x, want %x", value, record.value)
-	}
-	items, err := (secstoreBackend{}).List()
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, item := range items {
-		if item.path == record.path {
-			found = true
-			if !reflect.DeepEqual(item.attributes, record.attributes) {
-				t.Fatalf("Factotum attributes = %v, want %v", item.attributes, record.attributes)
+	for index, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			id := fmt.Sprintf("%d%d", os.Getpid(), index)
+			record := &storedRecord{itemRecord: &itemRecord{
+				path:           dbus.ObjectPath("/org/freedesktop/secrets/collection/login/" + id),
+				collectionPath: loginCollectionPath,
+				contentType:    tt.contentType,
+				attributes:     map[string]string{"username": "Alice's name", "service": "example", "description": strings.Repeat("x", 700), "token=abc==": "value=other", "token%3D": "percent"},
+			}, value: tt.value}
+			line, err := formatFactotumRecord(record)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-	}
-	if !found {
-		t.Fatal("Factotum did not list the test item")
+			line = append(line, '\n')
+			if _, err := ctl.Write(line); err != nil {
+				clear(line)
+				t.Fatal(err)
+			}
+			clear(line)
+			t.Cleanup(func() {
+				cmd := []byte("delkey proto=pass service=keyring collection=login id=" + id + "\n")
+				if _, err := ctl.Write(cmd); err != nil {
+					t.Errorf("remove test key: %v", err)
+				}
+			})
+			value, err := (secstoreBackend{}).GetSecret(record.itemRecord)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clear(value)
+			if !bytes.Equal(value, record.value) {
+				t.Fatal("Factotum returned an unexpected secret")
+			}
+			items, err := (secstoreBackend{}).List()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, item := range items {
+				if item.path == record.path {
+					if !reflect.DeepEqual(item.attributes, record.attributes) {
+						t.Fatalf("Factotum attributes = %v, want %v", item.attributes, record.attributes)
+					}
+					return
+				}
+			}
+			t.Fatal("Factotum did not list the test item")
+		})
 	}
 }
 
