@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -282,7 +283,14 @@ func TestFactotumRPCPasswordResponse(t *testing.T) {
 }
 
 func TestValidateFactotumNamespace(t *testing.T) {
-	namespace := t.TempDir()
+	if runtime.GOOS == "windows" {
+		t.Skip("Factotum namespaces use Unix sockets")
+	}
+	namespace, err := os.MkdirTemp("/tmp", "fk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(namespace) })
 	if err := os.Chmod(namespace, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +344,14 @@ func TestValidateFactotumNamespace(t *testing.T) {
 }
 
 func TestValidateFactotumNamespaceRejectsSymlink(t *testing.T) {
-	realNamespace := t.TempDir()
+	if runtime.GOOS == "windows" {
+		t.Skip("Factotum namespaces use Unix sockets")
+	}
+	realNamespace, err := os.MkdirTemp("/tmp", "fk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(realNamespace) })
 	if err := os.Chmod(realNamespace, 0700); err != nil {
 		t.Fatal(err)
 	}

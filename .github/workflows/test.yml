@@ -9,4 +9,19 @@ permissions:
   contents: read
 jobs:
   test:
-    uses: lufia/workflows/.github/workflows/go-test.yml@87182a21e45d32572eea26d16b42baf1e5da0537 # v0.12.0
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - ubuntu-latest
+        - macos-latest
+        go:
+        - 1.26.x
+        - 1.27.x
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+      with:
+        go-version: ${{ matrix.go }}
+    - run: go test -race ./...
