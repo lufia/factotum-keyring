@@ -60,32 +60,39 @@ type storedRecord struct {
 	value []byte
 }
 
+type writeOperation struct {
+	name   string
+	sender dbus.Sender
+}
+
 type server struct {
 	conn *dbus.Conn
 	mu   sync.Mutex
 	// writeMu serializes mutations while mu is released for interactive prompts.
-	writeMu     sync.Mutex
-	stop        chan struct{}
-	stopOnce    sync.Once
-	writeGuard  func() error
-	backend     keyringBackend
-	loaded      bool
-	exists      bool
-	nextSession int
-	nextItem    int
-	nextPrompt  int
-	sessions    map[dbus.ObjectPath]*sessionObject
-	prompts     map[dbus.ObjectPath]*unlockPrompt
-	unlockFlow  *unlockFlow
-	pinentry    func(title, description, prompt string) (string, error)
-	login       *collectionObject
+	writeMu        sync.Mutex
+	stop           chan struct{}
+	stopOnce       sync.Once
+	writeGuard     func() error
+	writeOperation writeOperation
+	backend        keyringBackend
+	loaded         bool
+	exists         bool
+	nextSession    int
+	nextItem       int
+	nextPrompt     int
+	sessions       map[dbus.ObjectPath]*sessionObject
+	prompts        map[dbus.ObjectPath]*unlockPrompt
+	unlockFlow     *unlockFlow
+	pinentry       func(title, description, prompt string) (string, error)
+	login          *collectionObject
 }
 
 func newServer() *server {
 	s := &server{
-		sessions: make(map[dbus.ObjectPath]*sessionObject),
-		prompts:  make(map[dbus.ObjectPath]*unlockPrompt),
-		stop:     make(chan struct{}),
+		sessions:       make(map[dbus.ObjectPath]*sessionObject),
+		prompts:        make(map[dbus.ObjectPath]*unlockPrompt),
+		stop:           make(chan struct{}),
+		writeOperation: writeOperation{name: "Update login keyring"},
 	}
 	s.login = &collectionObject{server: s, path: loginCollectionPath, label: "Login"}
 	return s
@@ -114,7 +121,21 @@ func newPersistentServer() *server {
 func (s *server) requestWritePIN(description, prompt string) (string, error) {
 	s.mu.Unlock()
 	defer s.mu.Lock()
-	return s.getPin("Update Login Keyring", description, prompt, s.stop)
+	title := "Authorize " + s.writeOperation.name
+	requester := "the login keyring"
+	if s.writeOperation.sender != "" {
+		requester = fmt.Sprintf("D-Bus client %s", s.writeOperation.sender)
+	}
+	requestDescription := fmt.Sprintf("%s requested by %s. %s", s.writeOperation.name, requester, description)
+	return s.getPin(title, requestDescription, prompt, s.stop)
+}
+
+func (s *server) beginWriteOperation(name string, sender dbus.Sender) func() {
+	previous := s.writeOperation
+	s.writeOperation = writeOperation{name: name, sender: sender}
+	return func() {
+		s.writeOperation = previous
+	}
 }
 
 func pathBase(path dbus.ObjectPath) string {
@@ -436,12 +457,12 @@ func matchingUnlockPaths(paths []dbus.ObjectPath, items map[dbus.ObjectPath]*ite
 	return result
 }
 
-func (s *server) CreateCollection(properties map[string]dbus.Variant, alias string) (dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
+func (s *server) CreateCollection(properties map[string]dbus.Variant, alias string, sender dbus.Sender) (dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
 	if alias != "default" {
 		return "", "/", dbus.MakeFailedError(errors.New("only the default login collection is supported"))
 	}
 	if value, ok := properties[collectionInterface+".Label"]; ok {
-		if err := s.login.Set(collectionInterface, "Label", value); err != nil {
+		if err := s.login.Set(collectionInterface, "Label", value, sender); err != nil {
 			return "", "/", err
 		}
 	}
@@ -553,12 +574,14 @@ type collectionObject struct {
 	modified uint64
 }
 
-func (c *collectionObject) Delete() (dbus.ObjectPath, *dbus.Error) {
+func (c *collectionObject) Delete(sender dbus.Sender) (dbus.ObjectPath, *dbus.Error) {
 	s := c.server
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	restoreOperation := s.beginWriteOperation("Delete collection", sender)
+	defer restoreOperation()
 	if !s.loaded {
 		return "/", &dbus.Error{Name: "org.freedesktop.Secret.Error.IsLocked", Body: []any{"collection is locked"}}
 	}
@@ -626,6 +649,12 @@ func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	operationName := "Create item"
+	if replace {
+		operationName = "Replace item"
+	}
+	restoreOperation := s.beginWriteOperation(operationName, sender)
+	defer restoreOperation()
 	if err := s.validateSession(secret.Session, sender); err != nil {
 		return "", "/", err
 	}
@@ -757,7 +786,7 @@ func (c *collectionObject) GetAll(interfaceName string) (map[string]dbus.Variant
 	return properties, nil
 }
 
-func (c *collectionObject) Set(interfaceName, propertyName string, value dbus.Variant) *dbus.Error {
+func (c *collectionObject) Set(interfaceName, propertyName string, value dbus.Variant, sender dbus.Sender) *dbus.Error {
 	if propertyName != "Label" {
 		return dbus.MakeFailedError(errors.New("property is read-only"))
 	}
@@ -770,6 +799,8 @@ func (c *collectionObject) Set(interfaceName, propertyName string, value dbus.Va
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	restoreOperation := s.beginWriteOperation("Rename collection", sender)
+	defer restoreOperation()
 	items, err := s.listItems()
 	if err != nil {
 		return dbus.MakeFailedError(err)
@@ -800,6 +831,8 @@ func (i *itemObject) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	restoreOperation := s.beginWriteOperation("Update item secret", sender)
+	defer restoreOperation()
 	if err := s.validateSession(secret.Session, sender); err != nil {
 		return err
 	}
@@ -866,12 +899,14 @@ func (i *itemObject) GetSecret(session dbus.ObjectPath, sender dbus.Sender) (Sec
 	return secret, nil
 }
 
-func (i *itemObject) Delete() (dbus.ObjectPath, *dbus.Error) {
+func (i *itemObject) Delete(sender dbus.Sender) (dbus.ObjectPath, *dbus.Error) {
 	s := i.server
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	restoreOperation := s.beginWriteOperation("Delete item", sender)
+	defer restoreOperation()
 	items, err := s.listItems()
 	if err != nil {
 		return "/", dbus.MakeFailedError(err)
@@ -940,12 +975,20 @@ func (i *itemObject) GetAll(interfaceName string) (map[string]dbus.Variant, *dbu
 	return properties, nil
 }
 
-func (i *itemObject) Set(interfaceName, propertyName string, value dbus.Variant) *dbus.Error {
+func (i *itemObject) Set(interfaceName, propertyName string, value dbus.Variant, sender dbus.Sender) *dbus.Error {
 	s := i.server
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	operationName := "Update item"
+	if propertyName == "Label" {
+		operationName = "Rename item"
+	} else if propertyName == "Attributes" {
+		operationName = "Update item attributes"
+	}
+	restoreOperation := s.beginWriteOperation(operationName, sender)
+	defer restoreOperation()
 	items, err := s.listItems()
 	if err != nil {
 		return dbus.MakeFailedError(err)

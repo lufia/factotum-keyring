@@ -72,7 +72,13 @@ func TestClientDisconnectDuringWritePrompt(t *testing.T) {
 	s.loaded = true
 	session := openTestSession(t, s)
 	started, resume := make(chan struct{}), make(chan struct{})
-	s.pinentry = func(_, _, _ string) (string, error) {
+	s.pinentry = func(title, description, _ string) (string, error) {
+		if title != "Authorize Create item" {
+			t.Errorf("pinentry title = %q, want %q", title, "Authorize Create item")
+		}
+		if !strings.Contains(description, "D-Bus client "+string(testSender)) {
+			t.Errorf("pinentry description = %q, want requesting sender", description)
+		}
 		close(started)
 		<-resume
 		return "test password", nil
@@ -464,7 +470,7 @@ func TestSecretsAreReadFromBackendAndSurviveMetadataChanges(t *testing.T) {
 		t.Fatalf("CreateItem: %v", err)
 	}
 	item := &itemObject{server: s, path: path}
-	if err := item.Set(itemInterface, "Label", dbus.MakeVariant("updated")); err != nil {
+	if err := item.Set(itemInterface, "Label", dbus.MakeVariant("updated"), testSender); err != nil {
 		t.Fatalf("Set label: %v", err)
 	}
 	secret, err := item.GetSecret(session, testSender)
@@ -735,7 +741,7 @@ func TestLoginLifecycle(t *testing.T) {
 	if backend.exists {
 		t.Fatal("unlock created a secstore file")
 	}
-	if err := s.login.Set(collectionInterface, "Label", dbus.MakeVariant("Work")); err != nil {
+	if err := s.login.Set(collectionInterface, "Label", dbus.MakeVariant("Work"), testSender); err != nil {
 		t.Fatal(err)
 	}
 	if backend.exists {
@@ -749,7 +755,7 @@ func TestLoginLifecycle(t *testing.T) {
 		t.Fatalf("incorrect collection metadata: %+v", backend.metadata)
 	}
 	applies := backend.applies
-	if err := s.login.Set(collectionInterface, "Label", dbus.MakeVariant("Renamed")); err != nil {
+	if err := s.login.Set(collectionInterface, "Label", dbus.MakeVariant("Renamed"), testSender); err != nil {
 		t.Fatal(err)
 	}
 	if backend.applies != applies || backend.metadata.label != "Renamed" {
@@ -783,10 +789,10 @@ func TestLoginLifecycle(t *testing.T) {
 
 func TestCreateCollectionRejectsAdditionalCollections(t *testing.T) {
 	s := newServer()
-	if _, _, err := s.CreateCollection(nil, ""); err == nil {
+	if _, _, err := s.CreateCollection(nil, "", testSender); err == nil {
 		t.Fatal("CreateCollection accepted an additional collection")
 	}
-	path, _, err := s.CreateCollection(nil, "default")
+	path, _, err := s.CreateCollection(nil, "default", testSender)
 	if err != nil || path != loginCollectionPath {
 		t.Fatalf("default collection = %s, %v", path, err)
 	}
@@ -848,7 +854,7 @@ func TestSetSecretAndDeleteCollection(t *testing.T) {
 	if err := item.SetSecret(Secret{Session: session, Value: []byte("ignored")}, testSender); err == nil {
 		t.Fatal("SetSecret accepted a locked item")
 	}
-	if _, err := s.login.Delete(); err == nil {
+	if _, err := s.login.Delete(testSender); err == nil {
 		t.Fatal("Delete accepted a locked collection")
 	}
 	if err := unlockTestServer(s); err != nil {
@@ -859,7 +865,7 @@ func TestSetSecretAndDeleteCollection(t *testing.T) {
 		t.Fatalf("secret after reload = %v, %v", secret, err)
 	}
 	clear(secret.Value)
-	if _, err := s.login.Delete(); err != nil {
+	if _, err := s.login.Delete(testSender); err != nil {
 		t.Fatal(err)
 	}
 	if backend.exists || len(backend.records) != 0 || len(backend.items) != 0 || s.login.label != "Login" || s.login.created != 0 || s.login.modified != 0 {
@@ -904,7 +910,7 @@ func TestDeleteCollectionRemovalFailureLocksCollection(t *testing.T) {
 		t.Fatal(err)
 	}
 	backend.removeError = errors.New("unavailable")
-	if _, err := s.login.Delete(); err == nil {
+	if _, err := s.login.Delete(testSender); err == nil {
 		t.Fatal("Delete ignored secstore removal failure")
 	}
 	if s.loaded || len(backend.items) != 0 || !backend.exists {
