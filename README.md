@@ -37,9 +37,8 @@ an item ID, and stores its label, `ctime`, `mtime`, and `mimetype`. Lookup
 attributes are stored as `attr='name=value'`; the secret bytes are Base64 in
 the private `!password` field. Attribute names containing `=` and fields
 containing line breaks cannot be represented and are rejected. The `mimetype`
-is quoted text, not Base64. Session parameters are not persisted; the supported
-`plain` session uses empty parameters. Existing `keyring` files are not
-migrated.
+is quoted text, not Base64. Session parameters are not persisted. Existing
+`keyring` files are not migrated.
 
 Unlocking the login collection starts a Secret Service prompt. Calling its
 `Prompt` method asks the configured pinentry program for the secstore password;
@@ -67,8 +66,13 @@ without retaining item records between requests. It clears temporary secret
 buffers that it owns after
 loading or saving, and clears input buffers after item creation. The buffers
 returned for D-Bus replies must remain valid until the D-Bus library sends them;
-the library's internal copies are outside the service's control. The `plain`
-session sends secrets unencrypted over D-Bus.
+the library's internal copies are outside the service's control. The service
+supports both `plain` and `dh-ietf1024-sha256-aes128-cbc-pkcs7` sessions. The
+`plain` session sends secrets unencrypted over D-Bus. The DH session encrypts
+secret values in transit, but does not authenticate the exchange or protect
+other D-Bus metadata. Its session key is cleared on close or disconnect, but
+Go's big integer operations are not constant-time and their temporary memory
+cannot be reliably erased.
 
 While locked, item metadata is not available, so `Service.SearchItems` cannot
 report matching locked items. Sessions are bound to the D-Bus client that
