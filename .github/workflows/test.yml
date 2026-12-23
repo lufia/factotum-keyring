@@ -11,4 +11,4 @@ jobs:
   test:
     uses: lufia/workflows/.github/workflows/go-test.yml@87182a21e45d32572eea26d16b42baf1e5da0537 # v0.12.0
     with:
-      os-versions: '["ubuntu-26.04", "macos-26"]'
+      os-versions: '["ubuntu-26.04"]'

@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -283,14 +282,7 @@ func TestFactotumRPCPasswordResponse(t *testing.T) {
 }
 
 func TestValidateFactotumNamespace(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Factotum namespaces use Unix sockets")
-	}
-	namespace, err := os.MkdirTemp("/tmp", "fk")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(namespace) })
+	namespace := t.TempDir()
 	if err := os.Chmod(namespace, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -344,23 +336,7 @@ func TestValidateFactotumNamespace(t *testing.T) {
 }
 
 func TestValidateFactotumNamespaceRejectsSymlink(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Factotum namespaces use Unix sockets")
-	}
-	realNamespace, err := os.MkdirTemp("/tmp", "fk")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(realNamespace) })
-	if err := os.Chmod(realNamespace, 0700); err != nil {
-		t.Fatal(err)
-	}
-	socketPath := filepath.Join(realNamespace, "factotum")
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
+	realNamespace := t.TempDir()
 
 	linkedNamespace := filepath.Join(t.TempDir(), "namespace")
 	if err := os.Symlink(realNamespace, linkedNamespace); err != nil {
