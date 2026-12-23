@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
 	"9fans.net/go/plan9"
@@ -113,17 +112,6 @@ func validateFactotumNamespace(namespace string) error {
 	}
 	if err := validateOwned(socketPath, socketInfo); err != nil {
 		return fmt.Errorf("unsafe factotum socket %q: %w", socketPath, err)
-	}
-	return nil
-}
-
-func validateOwned(path string, info os.FileInfo) error {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return fmt.Errorf("cannot inspect ownership")
-	}
-	if stat.Uid != uint32(os.Geteuid()) {
-		return fmt.Errorf("%s is owned by uid %d, not uid %d", path, stat.Uid, os.Geteuid())
 	}
 	return nil
 }
