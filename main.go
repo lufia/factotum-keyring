@@ -271,24 +271,37 @@ func (s *server) closeBackend() {
 }
 
 func (s *server) OpenSession(algorithm string, input dbus.Variant, sender dbus.Sender) (dbus.Variant, dbus.ObjectPath, *dbus.Error) {
-	if algorithm != "plain" {
+	var output dbus.Variant
+	var key []byte
+	switch algorithm {
+	case "plain":
+		if value, ok := input.Value().(string); !ok || value != "" {
+			return dbus.MakeVariant(""), "", &dbus.Error{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{"plain session input must be an empty string"}}
+		}
+		output = dbus.MakeVariant("")
+	case dhAlgorithm:
+		public, sessionKey, err := newDHSession(input)
+		if err != nil {
+			return dbus.MakeVariant(""), "", err
+		}
+		key = sessionKey
+		output = dbus.MakeVariant(public)
+	default:
 		return dbus.MakeVariant(""), "", &dbus.Error{Name: "org.freedesktop.DBus.Error.NotSupported", Body: []any{fmt.Sprintf("unsupported session algorithm %q", algorithm)}}
-	}
-	if value, ok := input.Value().(string); !ok || value != "" {
-		return dbus.MakeVariant(""), "", &dbus.Error{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{"plain session input must be an empty string"}}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	path := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/secrets/session/%d", s.nextSession))
 	s.nextSession++
-	session := &sessionObject{server: s, path: path, owner: string(sender)}
+	session := &sessionObject{server: s, path: path, owner: string(sender), key: key}
 	if s.conn != nil {
 		if err := exportObject(s.conn, session, path, sessionInterface); err != nil {
+			clear(key)
 			return dbus.MakeVariant(""), "", dbus.MakeFailedError(err)
 		}
 	}
 	s.sessions[path] = session
-	return dbus.MakeVariant(""), path, nil
+	return output, path, nil
 }
 
 // validateSession is called while holding s.mu.
@@ -480,7 +493,15 @@ func (s *server) GetSecrets(paths []dbus.ObjectPath, session dbus.ObjectPath, se
 			}
 			return nil, dbus.MakeFailedError(err)
 		}
-		result[path] = Secret{Session: session, Parameters: []byte{}, Value: value, ContentType: item.contentType}
+		secret, err := s.sessions[session].encryptSecret(value, item.contentType)
+		clear(value)
+		if err != nil {
+			for _, secret := range result {
+				clear(secret.Value)
+			}
+			return nil, dbus.MakeFailedError(err)
+		}
+		result[path] = secret
 	}
 	return result, nil
 }
@@ -574,9 +595,6 @@ func (c *collectionObject) Delete() (dbus.ObjectPath, *dbus.Error) {
 
 func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret Secret, replace bool, sender dbus.Sender) (dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
 	defer clear(secret.Value)
-	if len(secret.Parameters) != 0 {
-		return "", "/", dbus.MakeFailedError(errors.New("plain session parameters must be empty"))
-	}
 	label := ""
 	if v, ok := properties[itemInterface+".Label"]; ok {
 		var valid bool
@@ -610,6 +628,11 @@ func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret
 	if err := s.validateSession(secret.Session, sender); err != nil {
 		return "", "/", err
 	}
+	value, err := s.sessions[secret.Session].decryptSecret(secret)
+	if err != nil {
+		return "", "/", dbus.MakeFailedError(err)
+	}
+	defer clear(value)
 	items, err := s.listItems()
 	if err != nil {
 		return "", "/", dbus.MakeFailedError(err)
@@ -647,7 +670,7 @@ func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret
 		return nil
 	}
 	defer func() { s.writeGuard = nil }()
-	if err := s.save(items, item.path, secret.Value, meta, true); err != nil {
+	if err := s.save(items, item.path, value, meta, true); err != nil {
 		return "", "/", dbus.MakeFailedError(err)
 	}
 	if isNew {
@@ -765,9 +788,6 @@ type itemObject struct {
 
 func (i *itemObject) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
 	defer clear(secret.Value)
-	if len(secret.Parameters) != 0 {
-		return dbus.MakeFailedError(errors.New("plain session parameters must be empty"))
-	}
 	if strings.ContainsAny(secret.ContentType, "\r\n") {
 		return dbus.MakeFailedError(errors.New("content type cannot contain line breaks"))
 	}
@@ -779,6 +799,11 @@ func (i *itemObject) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
 	if err := s.validateSession(secret.Session, sender); err != nil {
 		return err
 	}
+	value, err := s.sessions[secret.Session].decryptSecret(secret)
+	if err != nil {
+		return dbus.MakeFailedError(err)
+	}
+	defer clear(value)
 	if !s.loaded {
 		return &dbus.Error{Name: "org.freedesktop.Secret.Error.IsLocked", Body: []any{"collection is locked"}}
 	}
@@ -800,7 +825,7 @@ func (i *itemObject) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
 		return nil
 	}
 	defer func() { s.writeGuard = nil }()
-	if err := s.save(items, i.path, secret.Value, meta, true); err != nil {
+	if err := s.save(items, i.path, value, meta, true); err != nil {
 		return dbus.MakeFailedError(err)
 	}
 	return nil
@@ -826,7 +851,12 @@ func (i *itemObject) GetSecret(session dbus.ObjectPath, sender dbus.Sender) (Sec
 		clear(value)
 		return Secret{}, dbus.MakeFailedError(err)
 	}
-	return Secret{Session: session, Parameters: []byte{}, Value: value, ContentType: item.contentType}, nil
+	defer clear(value)
+	secret, err := s.sessions[session].encryptSecret(value, item.contentType)
+	if err != nil {
+		return Secret{}, dbus.MakeFailedError(err)
+	}
+	return secret, nil
 }
 
 func (i *itemObject) Delete() (dbus.ObjectPath, *dbus.Error) {
@@ -945,6 +975,7 @@ type sessionObject struct {
 	server *server
 	path   dbus.ObjectPath
 	owner  string
+	key    []byte
 }
 
 type unlockFlow struct {
@@ -1234,6 +1265,8 @@ func (session *sessionObject) Close(sender dbus.Sender) *dbus.Error {
 		return &dbus.Error{Name: "org.freedesktop.Secret.Error.NoSession", Body: []any{"session does not exist"}}
 	}
 	delete(s.sessions, session.path)
+	clear(session.key)
+	session.key = nil
 	if err := s.unexportSession(session.path); err != nil {
 		return dbus.MakeFailedError(err)
 	}
@@ -1271,6 +1304,8 @@ func (s *server) handleNameOwnerChanged(signal *dbus.Signal) error {
 			continue
 		}
 		delete(s.sessions, path)
+		clear(session.key)
+		session.key = nil
 		if err := s.unexportSession(path); err != nil {
 			errs = append(errs, err)
 		}
