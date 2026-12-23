@@ -356,6 +356,203 @@ func waitForUnlockFlow(t *testing.T, s *server) {
 	}
 }
 
+func TestLockCancelsCollectionUnlock(t *testing.T) {
+	s := newServer()
+	s.backend = &testKeyringBackend{}
+	started, resume := make(chan struct{}), make(chan struct{})
+	s.pinentry = func(_, _, _ string) (string, error) {
+		close(started)
+		<-resume
+		return "password", nil
+	}
+	_, path, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}, testSender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prompts[path].Prompt("", testSender); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if _, _, err := s.Lock([]dbus.ObjectPath{loginCollectionPath}); err != nil {
+		close(resume)
+		t.Fatal(err)
+	}
+	close(resume)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unlockFlow != nil || s.loaded {
+		t.Fatal("collection lock did not cancel pending unlock")
+	}
+}
+
+func TestLockRemovesKeysWhenListFails(t *testing.T) {
+	backend := &testKeyringBackend{listError: errors.New("invalid key")}
+	s := newServer()
+	s.backend = backend
+	s.loaded = true
+	if _, _, err := s.Lock([]dbus.ObjectPath{loginCollectionPath}); err == nil {
+		t.Fatal("lock did not report item listing failure")
+	}
+	if s.loaded || backend.applies != 1 {
+		t.Fatal("lock did not attempt to remove keys")
+	}
+}
+
+func TestLockCancelsWritePrompt(t *testing.T) {
+	s := newPersistentServer()
+	secstoreBackend := s.backend.(*secstoreBackend)
+	remote := &testSecstoreSession{}
+	secstoreBackend.connect = func(password []byte, _ func() (string, error)) (secstoreSession, []byte, error) {
+		clear(password)
+		return remote, make([]byte, 16), nil
+	}
+	s.backend = &writePromptTestBackend{testKeyringBackend: &testKeyringBackend{}, secstore: secstoreBackend}
+	s.loaded = true
+	session := openTestSession(t, s)
+	started, resume := make(chan struct{}), make(chan struct{})
+	s.pinentry = func(_, _, _ string) (string, error) {
+		close(started)
+		<-resume
+		return "password", nil
+	}
+	writeDone := make(chan *dbus.Error, 1)
+	go func() {
+		_, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("secret")}, false, testSender)
+		writeDone <- err
+	}()
+	<-started
+	s.mu.Lock()
+	cancel := s.writeCancel
+	s.mu.Unlock()
+	lockDone := make(chan *dbus.Error, 1)
+	go func() {
+		_, _, err := s.Lock([]dbus.ObjectPath{loginCollectionPath})
+		lockDone <- err
+	}()
+	select {
+	case <-cancel:
+	case <-time.After(2 * time.Second):
+		close(resume)
+		t.Fatal("lock did not cancel the write prompt")
+	}
+	close(resume)
+	if err := <-writeDone; err == nil {
+		t.Fatal("cancelled write succeeded")
+	}
+	if err := <-lockDone; err != nil {
+		t.Fatal(err)
+	}
+	if remote.file != nil || s.loaded {
+		t.Fatal("cancelled write stored a file or left the collection unlocked")
+	}
+}
+
+func TestPendingLockRejectsWrites(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(*server, dbus.ObjectPath, dbus.ObjectPath) *dbus.Error
+	}{
+		{"create item", func(s *server, session, _ dbus.ObjectPath) *dbus.Error {
+			_, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("secret")}, false, testSender)
+			return err
+		}},
+		{"delete collection", func(s *server, _, _ dbus.ObjectPath) *dbus.Error {
+			_, err := s.login.Delete(testSender)
+			return err
+		}},
+		{"rename collection", func(s *server, _, _ dbus.ObjectPath) *dbus.Error {
+			return s.login.Set(collectionInterface, "Label", dbus.MakeVariant("changed"), testSender)
+		}},
+		{"set secret", func(s *server, session, item dbus.ObjectPath) *dbus.Error {
+			return (&itemObject{server: s, path: item}).SetSecret(Secret{Session: session, Value: []byte("secret")}, testSender)
+		}},
+		{"delete item", func(s *server, _, item dbus.ObjectPath) *dbus.Error {
+			_, err := (&itemObject{server: s, path: item}).Delete(testSender)
+			return err
+		}},
+		{"set item property", func(s *server, _, item dbus.ObjectPath) *dbus.Error {
+			return (&itemObject{server: s, path: item}).Set(itemInterface, "Label", dbus.MakeVariant("changed"), testSender)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newServer()
+			s.backend = &testKeyringBackend{}
+			s.loaded = true
+			session := openTestSession(t, s)
+			item, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("original")}, false, testSender)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.pendingLocks = 1
+			err = tt.call(s, session, item)
+			if err == nil || err.Name != "org.freedesktop.Secret.Error.IsLocked" {
+				t.Fatalf("write while lock is pending: %v", err)
+			}
+		})
+	}
+}
+
+func TestPendingLocksTrackedUntilEachLockCompletes(t *testing.T) {
+	s := newServer()
+	s.backend = &testKeyringBackend{}
+	s.loaded = true
+	s.writeMu.Lock()
+	done := make(chan *dbus.Error, 2)
+	for range 2 {
+		go func() {
+			_, _, err := s.Lock([]dbus.ObjectPath{loginCollectionPath, defaultAliasPath})
+			done <- err
+		}()
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		s.mu.Lock()
+		pending := s.pendingLocks
+		s.mu.Unlock()
+		if pending == 2 {
+			break
+		}
+		select {
+		case <-deadline:
+			s.writeMu.Unlock()
+			t.Fatal("lock requests did not register before waiting for writeMu")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	s.writeMu.Unlock()
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-deadline:
+			t.Fatal("lock request did not complete")
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingLocks != 0 || s.loaded {
+		t.Fatalf("pending locks = %d, loaded = %v", s.pendingLocks, s.loaded)
+	}
+}
+
+func TestWritePromptDoesNotStartWhileLockPending(t *testing.T) {
+	s := newServer()
+	s.pendingLocks = 1
+	s.pinentry = func(_, _, _ string) (string, error) {
+		t.Error("pinentry started while a lock was pending")
+		return "", nil
+	}
+	s.mu.Lock()
+	_, err := s.requestWritePIN("description", "prompt")
+	s.mu.Unlock()
+	if !errors.Is(err, errPromptDismissed) {
+		t.Fatalf("requestWritePIN error = %v, want prompt dismissed", err)
+	}
+}
+
 func TestCreateAndGetItem(t *testing.T) {
 	s := newServer()
 	session := openTestSession(t, s)
@@ -635,6 +832,16 @@ func TestPinentryProcessAndCancellation(t *testing.T) {
 	_, err = s.getPin("Title", "Description", "Password:", cancel)
 	if err == nil || time.Since(start) > 2*time.Second {
 		t.Fatalf("cancelled getPin = %v after %v", err, time.Since(start))
+	}
+	writeCancel := make(chan struct{})
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		close(writeCancel)
+	}()
+	start = time.Now()
+	_, err = s.getPin("Title", "Description", "Password:", make(chan struct{}), writeCancel)
+	if err == nil || time.Since(start) > 2*time.Second {
+		t.Fatalf("write-cancelled getPin = %v after %v", err, time.Since(start))
 	}
 }
 

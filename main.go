@@ -74,6 +74,8 @@ type server struct {
 	writeMu        sync.Mutex
 	stop           chan struct{}
 	stopOnce       sync.Once
+	writeCancel    chan struct{}
+	pendingLocks   int
 	writeGuard     func() error
 	writeOperation writeOperation
 	backend        keyringBackend
@@ -111,6 +113,11 @@ func newPersistentServer() *server {
 			return s.requestWritePIN("Enter the additional secstore PIN.", "Secstore PIN:")
 		},
 		beforeWrite: func() error {
+			select {
+			case <-s.writeCancel:
+				return errPromptDismissed
+			default:
+			}
 			if s.writeGuard != nil {
 				return s.writeGuard()
 			}
@@ -121,12 +128,23 @@ func newPersistentServer() *server {
 }
 
 func (s *server) requestWritePIN(description, prompt string) (string, error) {
+	if s.pendingLocks != 0 {
+		return "", errPromptDismissed
+	}
+	operation := s.writeOperation
+	cancel := s.writeCancel
 	s.mu.Unlock()
 	defer s.mu.Lock()
-	title := "Authorize " + s.writeOperation.name
-	requester := s.writeRequester(s.writeOperation.sender)
-	requestDescription := fmt.Sprintf("%s requested by %s. %s", s.writeOperation.name, requester, description)
-	return s.getPin(title, requestDescription, prompt, s.stop)
+	title := "Authorize " + operation.name
+	requester := s.writeRequester(operation.sender)
+	requestDescription := fmt.Sprintf("%s requested by %s. %s", operation.name, requester, description)
+	value, err := s.getPin(title, requestDescription, prompt, s.stop, cancel)
+	select {
+	case <-cancel:
+		return "", errPromptDismissed
+	default:
+	}
+	return value, err
 }
 
 func (s *server) writeRequester(sender dbus.Sender) string {
@@ -164,9 +182,12 @@ func (s *server) setWriteGuard(guard func() error) func() {
 
 func (s *server) beginWriteOperation(name string, sender dbus.Sender) func() {
 	previous := s.writeOperation
+	previousCancel := s.writeCancel
+	s.writeCancel = make(chan struct{})
 	s.writeOperation = writeOperation{name: name, sender: sender}
 	return func() {
 		s.writeOperation = previous
+		s.writeCancel = previousCancel
 	}
 }
 
@@ -383,24 +404,48 @@ func (s *server) validateSession(path dbus.ObjectPath, sender dbus.Sender) *dbus
 	return nil
 }
 
+func (s *server) checkPendingLock() *dbus.Error {
+	if s.pendingLocks != 0 {
+		return &dbus.Error{Name: "org.freedesktop.Secret.Error.IsLocked", Body: []any{"collection is being locked"}}
+	}
+	return nil
+}
+
 func (s *server) Lock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
+	s.mu.Lock()
+	pending := false
+	for _, path := range paths {
+		if path == loginCollectionPath || path == defaultAliasPath || strings.HasPrefix(string(path), string(loginCollectionPath)+"/") {
+			s.pendingLocks++
+			pending = true
+			s.cancelUnlockFlowLocked()
+			if s.writeCancel != nil {
+				select {
+				case <-s.writeCancel:
+				default:
+					close(s.writeCancel)
+				}
+			}
+			break
+		}
+	}
+	s.mu.Unlock()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if pending {
+		defer func() { s.pendingLocks-- }()
+	}
 	if !s.loaded {
 		result := []dbus.ObjectPath{}
-		shouldCancelPrompt := false
 		for _, path := range paths {
 			if path == loginCollectionPath || path == defaultAliasPath {
 				result = append(result, path)
 			}
-			if strings.HasPrefix(string(path), string(loginCollectionPath)+"/") {
-				shouldCancelPrompt = true
+			if path == loginCollectionPath || path == defaultAliasPath || strings.HasPrefix(string(path), string(loginCollectionPath)+"/") {
+				s.cancelUnlockFlowLocked()
 			}
-		}
-		if shouldCancelPrompt {
-			s.cancelUnlockFlowLocked()
 		}
 		if len(result) != 0 {
 			if err := s.backend.Apply(nil); err != nil {
@@ -410,13 +455,11 @@ func (s *server) Lock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPa
 		}
 		return result, "/", nil
 	}
-	items, err := s.listItems()
-	if err != nil {
-		return nil, "/", dbus.MakeFailedError(err)
-	}
+	items, listErr := s.listItems()
 	result := []dbus.ObjectPath{}
 	for _, path := range paths {
-		if path == loginCollectionPath || path == defaultAliasPath || items[path] != nil {
+		if path == loginCollectionPath || path == defaultAliasPath || items[path] != nil ||
+			(listErr != nil && strings.HasPrefix(string(path), string(loginCollectionPath)+"/")) {
 			result = append(result, path)
 		}
 	}
@@ -429,6 +472,9 @@ func (s *server) Lock(paths []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPa
 		}
 		s.loaded = false
 		s.closeBackend()
+	}
+	if listErr != nil {
+		return result, "/", dbus.MakeFailedError(listErr)
 	}
 	return result, "/", nil
 }
@@ -628,6 +674,9 @@ func (c *collectionObject) Delete(sender dbus.Sender) (dbus.ObjectPath, *dbus.Er
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkPendingLock(); err != nil {
+		return "/", err
+	}
 	restoreOperation := s.beginWriteOperation("Delete collection", sender)
 	defer restoreOperation()
 	restoreGuard := s.setWriteGuard(s.senderWriteGuard(sender))
@@ -699,6 +748,9 @@ func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkPendingLock(); err != nil {
+		return "", "/", err
+	}
 	if err := s.validateSession(secret.Session, sender); err != nil {
 		return "", "/", err
 	}
@@ -849,6 +901,9 @@ func (c *collectionObject) Set(interfaceName, propertyName string, value dbus.Va
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkPendingLock(); err != nil {
+		return err
+	}
 	restoreOperation := s.beginWriteOperation("Rename collection", sender)
 	defer restoreOperation()
 	restoreGuard := s.setWriteGuard(s.senderWriteGuard(sender))
@@ -883,6 +938,9 @@ func (i *itemObject) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkPendingLock(); err != nil {
+		return err
+	}
 	restoreOperation := s.beginWriteOperation("Update item secret", sender)
 	defer restoreOperation()
 	if err := s.validateSession(secret.Session, sender); err != nil {
@@ -957,6 +1015,9 @@ func (i *itemObject) Delete(sender dbus.Sender) (dbus.ObjectPath, *dbus.Error) {
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkPendingLock(); err != nil {
+		return "/", err
+	}
 	restoreOperation := s.beginWriteOperation("Delete item", sender)
 	defer restoreOperation()
 	restoreGuard := s.setWriteGuard(s.senderWriteGuard(sender))
@@ -1035,6 +1096,9 @@ func (i *itemObject) Set(interfaceName, propertyName string, value dbus.Variant,
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkPendingLock(); err != nil {
+		return err
+	}
 	operationName := "Update item"
 	if propertyName == "Label" {
 		operationName = "Rename item"
@@ -1137,15 +1201,21 @@ func (prompt *unlockPrompt) Dismiss(sender dbus.Sender) *dbus.Error {
 	return nil
 }
 
-func (s *server) getPin(title, description, prompt string, cancel <-chan struct{}) (string, error) {
+func (s *server) getPin(title, description, prompt string, cancel <-chan struct{}, extraCancel ...<-chan struct{}) (string, error) {
 	if s.pinentry != nil {
 		return s.pinentry(title, description, prompt)
+	}
+	var writeCancel <-chan struct{}
+	if len(extraCancel) != 0 {
+		writeCancel = extraCancel[0]
 	}
 	process := &cancellablePinentryProcess{}
 	cancelWatchDone := make(chan struct{})
 	go func() {
 		select {
 		case <-cancel:
+			process.Kill()
+		case <-writeCancel:
 			process.Kill()
 		case <-cancelWatchDone:
 		}

@@ -726,6 +726,7 @@ type testKeyringBackend struct {
 	loads       int
 	applies     int
 	loadError   error
+	listError   error
 	applyError  error
 	getError    error
 	removeError error
@@ -782,6 +783,9 @@ func (b *testKeyringBackend) Apply(records []*storedRecord) error {
 }
 
 func (b *testKeyringBackend) List() ([]*itemRecord, error) {
+	if b.listError != nil {
+		return nil, b.listError
+	}
 	var items []*itemRecord
 	for _, item := range b.items {
 		items = append(items, cloneItemRecord(item))
