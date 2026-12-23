@@ -90,8 +90,9 @@ func TestClientDisconnectDuringWritePrompt(t *testing.T) {
 	disconnected := make(chan error, 1)
 	go func() {
 		disconnected <- s.handleNameOwnerChanged(&dbus.Signal{
-			Name: "org.freedesktop.DBus.NameOwnerChanged",
-			Body: []any{string(testSender), string(testSender), ""},
+			Name:   "org.freedesktop.DBus.NameOwnerChanged",
+			Sender: "org.freedesktop.DBus",
+			Body:   []any{string(testSender), string(testSender), ""},
 		})
 	}()
 	select {
@@ -605,8 +606,9 @@ func TestSessionOwnerEnforcementAndDisconnectCleanup(t *testing.T) {
 	}
 
 	signal := &dbus.Signal{
-		Name: "org.freedesktop.DBus.NameOwnerChanged",
-		Body: []any{string(otherSender), string(otherSender), ""},
+		Name:   "org.freedesktop.DBus.NameOwnerChanged",
+		Sender: "org.freedesktop.DBus",
+		Body:   []any{string(otherSender), string(otherSender), ""},
 	}
 	if err := s.handleNameOwnerChanged(signal); err != nil {
 		t.Fatal(err)
@@ -626,18 +628,56 @@ func TestHandleNameOwnerChangedIgnoresUnrelatedSignals(t *testing.T) {
 	for _, signal := range []*dbus.Signal{
 		nil,
 		{Name: "org.freedesktop.DBus.NameAcquired", Body: []any{":1.2"}},
+		{Name: "org.freedesktop.DBus.NameOwnerChanged", Sender: ":1.2", Body: []any{":1.2", ":1.2", ""}},
 	} {
 		if err := s.handleNameOwnerChanged(signal); err != nil {
 			t.Errorf("handleNameOwnerChanged(%#v) = %v, want nil", signal, err)
 		}
 		for _, signal := range []*dbus.Signal{
-			{Name: "org.freedesktop.DBus.NameOwnerChanged", Body: []any{":1.2"}},
-			{Name: "org.freedesktop.DBus.NameOwnerChanged", Body: []any{":1.2", uint32(1), ""}},
+			{Name: "org.freedesktop.DBus.NameOwnerChanged", Sender: "org.freedesktop.DBus", Body: []any{":1.2"}},
+			{Name: "org.freedesktop.DBus.NameOwnerChanged", Sender: "org.freedesktop.DBus", Body: []any{":1.2", uint32(1), ""}},
 		} {
 			if err := s.handleNameOwnerChanged(signal); err == nil {
 				t.Errorf("handleNameOwnerChanged(%#v) accepted malformed signal", signal)
 			}
 		}
+	}
+}
+
+func TestHandleNameLost(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		signal *dbus.Signal
+		want   bool
+	}{
+		{
+			name:   "service",
+			signal: &dbus.Signal{Name: "org.freedesktop.DBus.NameLost", Sender: "org.freedesktop.DBus", Body: []any{serviceName}},
+			want:   true,
+		},
+		{
+			name:   "legacy",
+			signal: &dbus.Signal{Name: "org.freedesktop.DBus.NameLost", Sender: "org.freedesktop.DBus", Body: []any{legacyServiceName}},
+			want:   true,
+		},
+		{
+			name:   "forged sender",
+			signal: &dbus.Signal{Name: "org.freedesktop.DBus.NameLost", Sender: ":1.2", Body: []any{serviceName}},
+		},
+		{
+			name:   "other name",
+			signal: &dbus.Signal{Name: "org.freedesktop.DBus.NameLost", Sender: "org.freedesktop.DBus", Body: []any{"org.example.Other"}},
+		},
+		{
+			name:   "malformed",
+			signal: &dbus.Signal{Name: "org.freedesktop.DBus.NameLost", Sender: "org.freedesktop.DBus", Body: []any{}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := handleNameLost(test.signal); got != test.want {
+				t.Fatalf("handleNameLost(%#v) = %v, want %v", test.signal, got, test.want)
+			}
+		})
 	}
 }
 

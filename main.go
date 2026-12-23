@@ -1285,8 +1285,20 @@ func (l *legacyService) OpenSession(algorithm string, input dbus.Variant, sender
 	return l.server.OpenSession(algorithm, input, sender)
 }
 
+func isTrustedDBusSignal(signal *dbus.Signal) bool {
+	return signal != nil && signal.Sender == "org.freedesktop.DBus"
+}
+
+func handleNameLost(signal *dbus.Signal) bool {
+	if !isTrustedDBusSignal(signal) || signal.Name != "org.freedesktop.DBus.NameLost" || len(signal.Body) != 1 {
+		return false
+	}
+	name, ok := signal.Body[0].(string)
+	return ok && (name == serviceName || name == legacyServiceName)
+}
+
 func (s *server) handleNameOwnerChanged(signal *dbus.Signal) error {
-	if signal == nil || signal.Name != "org.freedesktop.DBus.NameOwnerChanged" {
+	if signal == nil || signal.Sender != "org.freedesktop.DBus" || signal.Name != "org.freedesktop.DBus.NameOwnerChanged" {
 		return nil
 	}
 	if len(signal.Body) != 3 {
@@ -1369,7 +1381,7 @@ func run(debug bool) error {
 		return fmt.Errorf("connect to session bus: %w", err)
 	}
 	defer conn.Close()
-	reply, err := conn.RequestName(serviceName, dbus.NameFlagReplaceExisting|dbus.NameFlagAllowReplacement)
+	reply, err := conn.RequestName(serviceName, dbus.NameFlagDoNotQueue)
 	if err != nil {
 		return fmt.Errorf("request D-Bus name %s: %w", serviceName, err)
 	}
@@ -1389,26 +1401,37 @@ func run(debug bool) error {
 			return fmt.Errorf("export login collection: %w", err)
 		}
 	}
-	legacyReply, err := conn.RequestName(legacyServiceName, dbus.NameFlagReplaceExisting|dbus.NameFlagAllowReplacement)
+	legacyReply, err := conn.RequestName(legacyServiceName, dbus.NameFlagDoNotQueue)
 	if err == nil && legacyReply == dbus.RequestNameReplyPrimaryOwner {
 		if err := exportObject(conn, &legacyService{server: s}, legacyServicePath, legacyServiceInterface); err != nil {
 			return fmt.Errorf("export legacy service: %w", err)
 		}
 	}
-	matchOptions := []dbus.MatchOption{
+	nameOwnerMatchOptions := []dbus.MatchOption{
 		dbus.WithMatchSender("org.freedesktop.DBus"),
 		dbus.WithMatchInterface("org.freedesktop.DBus"),
 		dbus.WithMatchMember("NameOwnerChanged"),
 	}
-	if err := conn.AddMatchSignal(matchOptions...); err != nil {
+	nameLostMatchOptions := []dbus.MatchOption{
+		dbus.WithMatchSender("org.freedesktop.DBus"),
+		dbus.WithMatchInterface("org.freedesktop.DBus"),
+		dbus.WithMatchMember("NameLost"),
+	}
+	if err := conn.AddMatchSignal(nameOwnerMatchOptions...); err != nil {
 		return fmt.Errorf("subscribe to D-Bus name owner changes: %w", err)
+	}
+	if err := conn.AddMatchSignal(nameLostMatchOptions...); err != nil {
+		return fmt.Errorf("subscribe to D-Bus name loss: %w", err)
 	}
 	dbusSignals := make(chan *dbus.Signal, 32)
 	conn.Signal(dbusSignals)
 	defer conn.RemoveSignal(dbusSignals)
 	defer func() {
-		if err := conn.RemoveMatchSignal(matchOptions...); err != nil {
+		if err := conn.RemoveMatchSignal(nameOwnerMatchOptions...); err != nil {
 			log.Printf("remove D-Bus name owner change match: %v", err)
+		}
+		if err := conn.RemoveMatchSignal(nameLostMatchOptions...); err != nil {
+			log.Printf("remove D-Bus name loss match: %v", err)
 		}
 	}()
 	osSignals := make(chan os.Signal, 1)
@@ -1430,7 +1453,20 @@ func run(debug bool) error {
 			}
 			return nil
 		case dbusSignal := <-dbusSignals:
-			if dbusSignal == nil || dbusSignal.Name != "org.freedesktop.DBus.NameOwnerChanged" {
+			if dbusSignal == nil {
+				continue
+			}
+			if handleNameLost(dbusSignal) {
+				s.writeMu.Lock()
+				err := s.backend.Apply(nil)
+				s.closeBackend()
+				s.writeMu.Unlock()
+				if err != nil {
+					return fmt.Errorf("clear login keys after D-Bus name loss: %w", err)
+				}
+				return nil
+			}
+			if dbusSignal.Name != "org.freedesktop.DBus.NameOwnerChanged" || dbusSignal.Sender != "org.freedesktop.DBus" {
 				continue
 			}
 			if err := s.handleNameOwnerChanged(dbusSignal); err != nil {
