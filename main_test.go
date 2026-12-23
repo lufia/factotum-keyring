@@ -209,6 +209,37 @@ func TestCreateAndGetItem(t *testing.T) {
 	}
 }
 
+func TestInvalidTextSecretDoesNotLockCollection(t *testing.T) {
+	s := newServer()
+	s.backend = &testKeyringBackend{}
+	if err := unlockTestServer(s); err != nil {
+		t.Fatal(err)
+	}
+	session := openTestSession(t, s)
+	path, _, err := s.login.CreateItem(nil, Secret{
+		Session: session, ContentType: "text/plain", Value: []byte("original"),
+	}, false, testSender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := &itemObject{server: s, path: path}
+	if err := item.SetSecret(Secret{
+		Session: session, ContentType: "text/plain", Value: []byte("line\nbreak"),
+	}, testSender); err == nil {
+		t.Fatal("SetSecret accepted a text secret containing a newline")
+	}
+	if _, _, err := s.login.CreateItem(nil, Secret{
+		Session: session, ContentType: "text/plain", Value: []byte{0},
+	}, false, testSender); err == nil {
+		t.Fatal("CreateItem accepted a text secret containing NUL")
+	}
+	got, err := item.GetSecret(session, testSender)
+	if err != nil || string(got.Value) != "original" {
+		t.Fatalf("rejected text secret changed or locked the collection: %v", err)
+	}
+	clear(got.Value)
+}
+
 func TestUnlockPromptCoalescesAndRequestsOptionalPIN(t *testing.T) {
 	backend := &credentialTestBackend{
 		testKeyringBackend: &testKeyringBackend{},

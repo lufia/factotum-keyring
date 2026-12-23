@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
+	"net/url"
 	"os"
 	"os/user"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"9fans.net/go/plan9"
 	"9fans.net/go/plan9/client"
@@ -77,7 +80,7 @@ func mountFactotum() (*client.Fsys, error) {
 }
 
 func (secstoreBackend) GetSecret(record *itemRecord) (value []byte, err error) {
-	value = make([]byte, base64.StdEncoding.DecodedLen(maxFactotumRPC))
+	value = make([]byte, maxFactotumRPC)
 	n, err := readFactotumSecret(record, value)
 	if err != nil {
 		clear(value)
@@ -88,6 +91,10 @@ func (secstoreBackend) GetSecret(record *itemRecord) (value []byte, err error) {
 
 func readFactotumSecret(record *itemRecord, value []byte) (int, error) {
 	collection, id, err := recordIdentifiers(record)
+	if err != nil {
+		return 0, err
+	}
+	text, err := textSecret(record.contentType)
 	if err != nil {
 		return 0, err
 	}
@@ -103,12 +110,12 @@ func readFactotumSecret(record *itemRecord, value []byte) (int, error) {
 	defer rpc.Close()
 	start := "start proto=pass role=client service=" + quoteFactotum(keyringService) +
 		" collection=" + quoteFactotum(collection) + " id=" + quoteFactotum(id)
-	if _, err := factotumRPC(rpc, []byte(start), false, nil); err != nil {
+	if _, err := factotumRPC(rpc, []byte(start), false, false, nil); err != nil {
 		return 0, err
 	}
 	var n int
 	withSecretMode(func() {
-		n, err = factotumRPC(rpc, []byte("read "), true, value)
+		n, err = factotumRPC(rpc, []byte("read "), true, !text, value)
 	})
 	return n, err
 }
@@ -118,7 +125,7 @@ type factotumRPCFile interface {
 	Write([]byte) (int, error)
 }
 
-func factotumRPC(rpc factotumRPCFile, request []byte, readSecret bool, output []byte) (int, error) {
+func factotumRPC(rpc factotumRPCFile, request []byte, readSecret, encoded bool, output []byte) (int, error) {
 	n, err := rpc.Write(request)
 	if err != nil {
 		return 0, fmt.Errorf("write factotum rpc: %w", err)
@@ -156,15 +163,24 @@ func factotumRPC(rpc factotumRPCFile, request []byte, readSecret bool, output []
 	if err != nil || len(bytes.TrimSpace(rest)) != 0 {
 		return 0, errors.New("invalid factotum password response")
 	}
-	if len(output) < base64.StdEncoding.DecodedLen(len(password)) {
+	if encoded {
+		if len(output) < base64.StdEncoding.DecodedLen(len(password)) {
+			return 0, errors.New("factotum password response is too large")
+		}
+		n, err = base64.StdEncoding.Decode(output, password)
+		if err != nil {
+			clear(output)
+			return 0, errors.New("invalid base64 password from factotum")
+		}
+		return n, nil
+	}
+	if len(output) < len(password) {
 		return 0, errors.New("factotum password response is too large")
 	}
-	n, err = base64.StdEncoding.Decode(output, password)
-	if err != nil {
-		clear(output)
-		return 0, errors.New("invalid base64 password from factotum")
+	if err := validateTextSecret(password); err != nil {
+		return 0, fmt.Errorf("invalid factotum password response: %w", err)
 	}
-	return n, nil
+	return copy(output, password), nil
 }
 
 func nextFactotumToken(input []byte) ([]byte, []byte, error) {
@@ -587,11 +603,17 @@ func formatFactotumRecord(record *storedRecord) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	text, err := textSecret(record.contentType)
+	if err != nil {
+		return nil, err
+	}
+	if text {
+		if err := validateTextSecret(record.value); err != nil {
+			return nil, err
+		}
+	}
 	values := []string{record.label, record.attributes["username"], record.contentType}
 	for key, value := range record.attributes {
-		if strings.Contains(key, "=") {
-			return nil, fmt.Errorf("attribute name %q contains '=' and cannot be stored in factotum", key)
-		}
 		values = append(values, key, value)
 	}
 	for _, value := range values {
@@ -617,8 +639,8 @@ func formatFactotumRecord(record *storedRecord) ([]byte, error) {
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		value := key + "=" + record.attributes[key]
-		fields = append(fields, "attr="+quoteFactotum(value))
+		name := strings.ReplaceAll(strings.ReplaceAll(key, "%", "%25"), "=", "%3D")
+		fields = append(fields, "attr="+quoteFactotum(name+"="+record.attributes[key]))
 	}
 	if len(fields)+1 > maxFactotumKeyFields {
 		return nil, errors.New("too many fields for a factotum key")
@@ -627,15 +649,59 @@ func formatFactotumRecord(record *storedRecord) ([]byte, error) {
 		return nil, errors.New("factotum key metadata is too large to list")
 	}
 	prefix := strings.Join(fields, " ") + " !password='"
-	encodedLen := base64.StdEncoding.EncodedLen(len(record.value))
+	encodedLen := len(record.value) + bytes.Count(record.value, []byte("'"))
+	if !text {
+		encodedLen = base64.StdEncoding.EncodedLen(len(record.value))
+	}
 	if 3+len(quoteFactotum(record.attributes["username"]))+1+2+encodedLen > maxFactotumRPC {
 		return nil, errors.New("secret and username are too large for a factotum RPC response")
 	}
 	line := make([]byte, len(prefix)+encodedLen+1, len(prefix)+encodedLen+2)
 	copy(line, prefix)
-	base64.StdEncoding.Encode(line[len(prefix):len(prefix)+encodedLen], record.value)
+	if text {
+		pos := len(prefix)
+		for _, b := range record.value {
+			line[pos] = b
+			pos++
+			if b == '\'' {
+				line[pos] = b
+				pos++
+			}
+		}
+	} else {
+		base64.StdEncoding.Encode(line[len(prefix):len(prefix)+encodedLen], record.value)
+	}
 	line[len(line)-1] = '\''
 	return line, nil
+}
+
+func textSecret(contentType string) (bool, error) {
+	if contentType == "" {
+		return false, nil
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false, fmt.Errorf("invalid secret content type: %w", err)
+	}
+	return strings.HasPrefix(mediaType, "text/"), nil
+}
+
+func validateTextSecret(value []byte) error {
+	if !utf8.Valid(value) || bytes.ContainsAny(value, "\x00\r\n") {
+		return errors.New("text secret must be valid UTF-8 without NUL or line breaks")
+	}
+	return nil
+}
+
+func validateSecret(contentType string, value []byte) error {
+	text, err := textSecret(contentType)
+	if err != nil {
+		return err
+	}
+	if text {
+		return validateTextSecret(value)
+	}
+	return nil
 }
 
 func recordIdentifiers(record *itemRecord) (string, string, error) {
@@ -864,17 +930,28 @@ func parseFactotumKey(line []byte, includeSecret bool) (*storedRecord, *itemReco
 	if !includeSecret && passwordCount > 1 {
 		return nil, nil, errors.New("keyring record contains multiple password fields")
 	}
-	if includeSecret {
-		password = make([]byte, base64.StdEncoding.DecodedLen(len(encodedPasswords[0])))
-		n, err := base64.StdEncoding.Decode(password, encodedPasswords[0])
-		if err != nil {
-			return nil, nil, errors.New("invalid base64 keyring secret")
-		}
-		password = password[:n]
-	}
 	contentType, err := requiredFactotumField(fields, "mimetype")
 	if err != nil {
 		return nil, nil, err
+	}
+	text, err := textSecret(contentType)
+	if err != nil {
+		return nil, nil, err
+	}
+	if includeSecret {
+		if text {
+			password = bytes.Clone(encodedPasswords[0])
+			if err := validateTextSecret(password); err != nil {
+				return nil, nil, errors.New("invalid text keyring secret")
+			}
+		} else {
+			password = make([]byte, base64.StdEncoding.DecodedLen(len(encodedPasswords[0])))
+			n, err := base64.StdEncoding.Decode(password, encodedPasswords[0])
+			if err != nil {
+				return nil, nil, errors.New("invalid base64 keyring secret")
+			}
+			password = password[:n]
+		}
 	}
 	createdText, err := requiredFactotumField(fields, "ctime")
 	if err != nil {
@@ -899,7 +976,10 @@ func parseFactotumKey(line []byte, includeSecret bool) (*storedRecord, *itemReco
 		if separator < 0 {
 			return nil, nil, fmt.Errorf("invalid keyring attribute %q", value)
 		}
-		name := value[:separator]
+		name, err := url.PathUnescape(value[:separator])
+		if err != nil {
+			return nil, nil, errors.New("invalid encoded keyring attribute name")
+		}
 		if _, exists := attributes[name]; exists {
 			return nil, nil, fmt.Errorf("duplicate keyring attribute %q", name)
 		}
