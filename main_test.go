@@ -553,6 +553,31 @@ func TestWritePromptDoesNotStartWhileLockPending(t *testing.T) {
 	}
 }
 
+func TestLockedCollectionReturnsIsLocked(t *testing.T) {
+	s := newServer()
+	s.backend = &testKeyringBackend{}
+
+	if _, err := s.login.SearchItems(map[string]string{"service": "example"}); err == nil {
+		t.Fatal("locked collection SearchItems succeeded")
+	} else if err.Name != "org.freedesktop.Secret.Error.IsLocked" {
+		t.Fatalf("locked collection SearchItems error = %q, want IsLocked", err.Name)
+	}
+
+	session := openTestSession(t, s)
+	if _, _, err := s.login.CreateItem(nil, Secret{Session: session, Value: []byte("secret")}, false, testSender); err == nil {
+		t.Fatal("locked collection CreateItem succeeded")
+	} else if err.Name != "org.freedesktop.Secret.Error.IsLocked" {
+		t.Fatalf("locked collection CreateItem error = %q, want IsLocked", err.Name)
+	}
+
+	item := &itemObject{server: s, path: dbus.ObjectPath("/org/freedesktop/secrets/collection/login/1")}
+	if _, err := item.GetSecret(session, testSender); err == nil {
+		t.Fatal("locked item GetSecret succeeded")
+	} else if err.Name != "org.freedesktop.Secret.Error.IsLocked" {
+		t.Fatalf("locked item GetSecret error = %q, want IsLocked", err.Name)
+	}
+}
+
 func TestCreateAndGetItem(t *testing.T) {
 	s := newServer()
 	session := openTestSession(t, s)
