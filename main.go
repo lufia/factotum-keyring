@@ -39,6 +39,18 @@ const (
 )
 
 var errPromptDismissed = errors.New("prompt dismissed")
+var errCollectionLocked = errors.New("collection is locked")
+
+func collectionLockedError() *dbus.Error {
+	return &dbus.Error{Name: "org.freedesktop.Secret.Error.IsLocked", Body: []any{"collection is locked"}}
+}
+
+func listItemsDBusError(err error) *dbus.Error {
+	if errors.Is(err, errCollectionLocked) {
+		return collectionLockedError()
+	}
+	return dbus.MakeFailedError(err)
+}
 
 type Secret struct {
 	Session     dbus.ObjectPath
@@ -298,7 +310,7 @@ func (s *server) exportItem(path dbus.ObjectPath) error {
 
 func (s *server) listItems() (map[dbus.ObjectPath]*itemRecord, error) {
 	if !s.loaded {
-		return nil, errors.New("collection is locked")
+		return nil, errCollectionLocked
 	}
 	records, err := s.backend.List()
 	if err != nil {
@@ -590,7 +602,7 @@ func (s *server) GetSecrets(paths []dbus.ObjectPath, session dbus.ObjectPath, se
 	}
 	items, err := s.listItems()
 	if err != nil {
-		return nil, dbus.MakeFailedError(err)
+		return nil, listItemsDBusError(err)
 	}
 	result := make(map[dbus.ObjectPath]Secret)
 	for _, path := range paths {
@@ -682,11 +694,11 @@ func (c *collectionObject) Delete(sender dbus.Sender) (dbus.ObjectPath, *dbus.Er
 	restoreGuard := s.setWriteGuard(s.senderWriteGuard(sender))
 	defer restoreGuard()
 	if !s.loaded {
-		return "/", &dbus.Error{Name: "org.freedesktop.Secret.Error.IsLocked", Body: []any{"collection is locked"}}
+		return "/", collectionLockedError()
 	}
 	items, err := s.listItems()
 	if err != nil {
-		return "/", dbus.MakeFailedError(err)
+		return "/", listItemsDBusError(err)
 	}
 	if s.exists {
 		if err := s.backend.Remove(); err != nil {
@@ -764,7 +776,7 @@ func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret
 	}
 	items, err := s.listItems()
 	if err != nil {
-		return "", "/", dbus.MakeFailedError(err)
+		return "", "/", listItemsDBusError(err)
 	}
 	now := uint64(time.Now().Unix())
 	var item *itemRecord
@@ -823,7 +835,7 @@ func (c *collectionObject) SearchItems(attributes map[string]string) ([]dbus.Obj
 	defer s.mu.Unlock()
 	items, err := s.listItems()
 	if err != nil {
-		return nil, dbus.MakeFailedError(err)
+		return nil, listItemsDBusError(err)
 	}
 	paths := []dbus.ObjectPath{}
 	for path, item := range items {
@@ -910,7 +922,7 @@ func (c *collectionObject) Set(interfaceName, propertyName string, value dbus.Va
 	defer restoreGuard()
 	items, err := s.listItems()
 	if err != nil {
-		return dbus.MakeFailedError(err)
+		return listItemsDBusError(err)
 	}
 	if !s.exists {
 		c.label = label
@@ -955,11 +967,11 @@ func (i *itemObject) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
 		return dbus.MakeFailedError(err)
 	}
 	if !s.loaded {
-		return &dbus.Error{Name: "org.freedesktop.Secret.Error.IsLocked", Body: []any{"collection is locked"}}
+		return collectionLockedError()
 	}
 	items, err := s.listItems()
 	if err != nil {
-		return dbus.MakeFailedError(err)
+		return listItemsDBusError(err)
 	}
 	item := items[i.path]
 	if item == nil {
@@ -990,7 +1002,7 @@ func (i *itemObject) GetSecret(session dbus.ObjectPath, sender dbus.Sender) (Sec
 	}
 	items, err := s.listItems()
 	if err != nil {
-		return Secret{}, dbus.MakeFailedError(err)
+		return Secret{}, listItemsDBusError(err)
 	}
 	item := items[i.path]
 	if item == nil {
@@ -1024,7 +1036,7 @@ func (i *itemObject) Delete(sender dbus.Sender) (dbus.ObjectPath, *dbus.Error) {
 	defer restoreGuard()
 	items, err := s.listItems()
 	if err != nil {
-		return "/", dbus.MakeFailedError(err)
+		return "/", listItemsDBusError(err)
 	}
 	if items[i.path] == nil {
 		return "/", dbus.MakeFailedError(errors.New("item not found"))
@@ -1111,7 +1123,7 @@ func (i *itemObject) Set(interfaceName, propertyName string, value dbus.Variant,
 	defer restoreGuard()
 	items, err := s.listItems()
 	if err != nil {
-		return dbus.MakeFailedError(err)
+		return listItemsDBusError(err)
 	}
 	item := items[i.path]
 	if item == nil {
