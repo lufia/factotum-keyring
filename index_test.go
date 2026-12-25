@@ -18,6 +18,34 @@ func indexedRecord(id string, attributes map[string]string) *storedRecord {
 	}}
 }
 
+func TestIndexStoreStateDirectory(t *testing.T) {
+	home := t.TempDir()
+	state := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SECSTORE_USER", "index-test")
+	t.Setenv("secstore", "")
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+	for _, tt := range []struct {
+		name, value, root string
+	}{
+		{"absolute", state, state},
+		{"unset", "", filepath.Join(home, ".local", "state")},
+		{"relative", "relative", filepath.Join(home, ".local", "state")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", tt.value)
+			index, err := newIndexStore()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := filepath.Dir(index.dir), filepath.Join(tt.root, "factotum-keyring"); got != want {
+				t.Fatalf("index directory parent = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestIndexSearchAndRecovery(t *testing.T) {
 	index := &indexStore{dir: filepath.Join(t.TempDir(), "index")}
 	paths, err := index.search(map[string]string{"service": "missing"})

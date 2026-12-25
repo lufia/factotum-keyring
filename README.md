@@ -76,8 +76,8 @@ Go's big integer operations are not constant-time and their temporary memory
 cannot be reliably erased.
 
 Locked searches use per-item indexes under
-`$XDG_DATA_HOME/factotum-keyring` (or `~/.local/share/factotum-keyring` when
-`XDG_DATA_HOME` is unset or relative), separated by secstore address and user.
+`$XDG_STATE_HOME/factotum-keyring` (or `~/.local/state/factotum-keyring` when
+`XDG_STATE_HOME` is unset or relative), separated by secstore address and user.
 Indexes contain attribute names and SHA-256 hashes of attribute values, not
 secrets. Names, item counts and guessable attribute values can still be exposed.
 Missing indexes produce no matches; unlocking rebuilds them from secstore.

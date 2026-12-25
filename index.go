@@ -25,13 +25,13 @@ type indexStore struct {
 }
 
 func newIndexStore() (*indexStore, error) {
-	data := os.Getenv("XDG_DATA_HOME")
-	if !filepath.IsAbs(data) {
+	state := os.Getenv("XDG_STATE_HOME")
+	if !filepath.IsAbs(state) {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return nil, fmt.Errorf("determine home directory: %w", err)
 		}
-		data = filepath.Join(home, ".local", "share")
+		state = filepath.Join(home, ".local", "state")
 	}
 	name, err := secstoreUser()
 	if err != nil {
@@ -42,7 +42,7 @@ func newIndexStore() (*indexStore, error) {
 		return nil, err
 	}
 	identity := sha256.Sum256([]byte(address + "\x00" + name))
-	return &indexStore{dir: filepath.Join(data, "factotum-keyring", hex.EncodeToString(identity[:]))}, nil
+	return &indexStore{dir: filepath.Join(state, "factotum-keyring", hex.EncodeToString(identity[:]))}, nil
 }
 
 func (i *indexStore) ensureDir() error {
