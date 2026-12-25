@@ -83,24 +83,26 @@ type server struct {
 	conn *dbus.Conn
 	mu   sync.Mutex
 	// writeMu serializes mutations while mu is released for interactive prompts.
-	writeMu        sync.Mutex
-	stop           chan struct{}
-	stopOnce       sync.Once
-	writeCancel    chan struct{}
-	pendingLocks   int
-	writeGuard     func() error
-	writeOperation writeOperation
-	backend        keyringBackend
-	loaded         bool
-	exists         bool
-	nextSession    int
-	nextItem       int
-	nextPrompt     int
-	sessions       map[dbus.ObjectPath]*sessionObject
-	prompts        map[dbus.ObjectPath]*unlockPrompt
-	unlockFlow     *unlockFlow
-	pinentry       func(title, description, prompt string) (string, error)
-	login          *collectionObject
+	writeMu                sync.Mutex
+	stop                   chan struct{}
+	stopOnce               sync.Once
+	writeCancel            chan struct{}
+	pendingLocks           int
+	writeGuard             func() error
+	writeOperation         writeOperation
+	backend                keyringBackend
+	index                  *indexStore
+	clearWriteHashOnUnlock bool
+	loaded                 bool
+	exists                 bool
+	nextSession            int
+	nextItem               int
+	nextPrompt             int
+	sessions               map[dbus.ObjectPath]*sessionObject
+	prompts                map[dbus.ObjectPath]*unlockPrompt
+	unlockFlow             *unlockFlow
+	pinentry               func(title, description, prompt string) (string, error)
+	login                  *collectionObject
 }
 
 func newServer() *server {
@@ -241,6 +243,10 @@ func (s *server) unlockWithCredentials(password []byte, promptPIN func() (string
 	if s.loaded {
 		return nil
 	}
+	return s.reloadWithCredentials(password, promptPIN)
+}
+
+func (s *server) reloadWithCredentials(password []byte, promptPIN func() (string, error)) error {
 	var metadata collectionMetadata
 	var records []*storedRecord
 	var exists bool
@@ -284,17 +290,33 @@ func (s *server) unlockWithCredentials(password []byte, promptPIN func() (string
 			next = id + 1
 		}
 	}
+	if s.index != nil {
+		if err := s.index.rebuild(records); err != nil {
+			return fmt.Errorf("rebuild login index: %w", err)
+		}
+	}
 	if err := s.backend.Apply(records); err != nil {
+		s.loaded = false
 		return errors.Join(fmt.Errorf("load Factotum keys: %w", err), s.backend.Apply(nil))
 	}
 	for _, record := range records {
 		if err := s.exportItem(record.path); err != nil {
+			s.loaded = false
 			cleanupErr := s.backend.Apply(nil)
 			return errors.Join(fmt.Errorf("export item: %w", err), cleanupErr)
 		}
 	}
 	if exists {
 		s.login.label, s.login.created, s.login.modified = metadata.label, metadata.created, metadata.modified
+	} else {
+		s.login.label, s.login.created, s.login.modified = "Login", 0, 0
+	}
+	if s.clearWriteHashOnUnlock && s.index != nil {
+		if err := s.index.clearHash(); err != nil {
+			s.loaded = false
+			return errors.Join(fmt.Errorf("clear recovery state: %w", err), s.backend.Apply(nil))
+		}
+		s.clearWriteHashOnUnlock = false
 	}
 	s.exists, s.nextItem, s.loaded = exists, next, true
 	loaded = true
@@ -332,6 +354,9 @@ func (s *server) listItems() (map[dbus.ObjectPath]*itemRecord, error) {
 // save obtains all existing secret values from Factotum only for the duration
 // of the update. A saved but incompletely applied update leaves the collection locked.
 func (s *server) save(items map[dbus.ObjectPath]*itemRecord, changed dbus.ObjectPath, value []byte, metadata collectionMetadata, updateKeys bool) error {
+	if err := s.recoverPendingIndex(); err != nil {
+		return err
+	}
 	records := make([]*storedRecord, 0, len(items))
 	defer func() { eraseRecordSecrets(records) }()
 	for path, item := range items {
@@ -348,11 +373,34 @@ func (s *server) save(items map[dbus.ObjectPath]*itemRecord, changed dbus.Object
 		}
 		records = append(records, entry)
 	}
+	var target map[string]bool
+	if s.index != nil {
+		var err error
+		target, err = s.index.prepare(records)
+		if err != nil {
+			return fmt.Errorf("prepare login index: %w", err)
+		}
+	}
 	if err := s.backend.Save(metadata, records); err != nil {
-		s.loaded = false
-		applyErr := s.backend.Apply(nil)
-		s.closeBackend()
-		return errors.Join(fmt.Errorf("save collection: %w", err), applyErr)
+		if s.index != nil && (errors.Is(err, errSecstoreBeforeWrite) || errors.Is(err, errSecstoreUnchanged)) {
+			err = errors.Join(err, s.index.abort())
+		}
+		if errors.Is(err, errSecstoreNeedsUnlock) {
+			s.clearWriteHashOnUnlock = true
+			s.loaded = false
+			applyErr := s.backend.Apply(nil)
+			s.closeBackend()
+			return errors.Join(fmt.Errorf("save collection: %w", err), applyErr)
+		}
+		return fmt.Errorf("save collection: %w", err)
+	}
+	if s.index != nil {
+		if err := s.index.finish(target); err != nil {
+			s.loaded = false
+			cleanupErr := s.backend.Apply(nil)
+			s.closeBackend()
+			return errors.Join(fmt.Errorf("collection saved but index update failed: %w", err), cleanupErr)
+		}
 	}
 	s.exists = true
 	s.login.label, s.login.created, s.login.modified = metadata.label, metadata.created, metadata.modified
@@ -365,6 +413,30 @@ func (s *server) save(items map[dbus.ObjectPath]*itemRecord, changed dbus.Object
 		}
 	}
 	return nil
+}
+
+// recoverPendingIndex runs with writeMu and mu held.
+func (s *server) recoverPendingIndex() error {
+	if s.index == nil {
+		return nil
+	}
+	pending, err := s.index.hasPending()
+	if err != nil || !pending {
+		return err
+	}
+	password, err := s.requestWritePIN("Enter the secstore password to recover the login index.", "Secstore password:")
+	if err != nil {
+		return err
+	}
+	passwordBytes := []byte(password)
+	password = ""
+	defer clear(passwordBytes)
+	if err := s.reloadWithCredentials(passwordBytes, func() (string, error) {
+		return s.requestWritePIN("Enter the additional secstore PIN.", "Secstore PIN:")
+	}); err != nil {
+		return err
+	}
+	return errors.New("login index was recovered; retry the operation")
 }
 
 func (s *server) closeBackend() {
@@ -576,9 +648,21 @@ func (s *server) CreateCollection(properties map[string]dbus.Variant, alias stri
 }
 
 func (s *server) SearchItems(attributes map[string]string) ([]dbus.ObjectPath, []dbus.ObjectPath, *dbus.Error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	unlocked, locked := []dbus.ObjectPath{}, []dbus.ObjectPath{}
+	if s.index != nil {
+		paths, err := s.searchIndex(attributes)
+		if err != nil {
+			return nil, nil, dbus.MakeFailedError(err)
+		}
+		if s.loaded {
+			return paths, locked, nil
+		}
+		return unlocked, paths, nil
+	}
 	if !s.loaded {
 		return unlocked, locked, nil
 	}
@@ -592,6 +676,52 @@ func (s *server) SearchItems(attributes map[string]string) ([]dbus.ObjectPath, [
 		}
 	}
 	return unlocked, locked, nil
+}
+
+// searchIndex is called with both writeMu and mu held.
+func (s *server) searchIndex(attributes map[string]string) ([]dbus.ObjectPath, error) {
+	paths, err := s.index.search(attributes)
+	if errors.Is(err, errIndexPending) {
+		if lockErr := s.checkPendingLock(); lockErr != nil {
+			return nil, lockErr
+		}
+		restore := s.beginWriteOperation("Recover login index", "")
+		defer restore()
+		password, pinErr := s.requestWritePIN("Enter the secstore password to recover the login index.", "Secstore password:")
+		if pinErr != nil {
+			return nil, pinErr
+		}
+		passwordBytes := []byte(password)
+		password = ""
+		defer clear(passwordBytes)
+		if err := s.reloadWithCredentials(passwordBytes, func() (string, error) {
+			return s.requestWritePIN("Enter the additional secstore PIN.", "Secstore PIN:")
+		}); err != nil {
+			return nil, err
+		}
+		paths, err = s.index.search(attributes)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if s.loaded {
+		items, err := s.listItems()
+		if err != nil {
+			return nil, err
+		}
+		paths = paths[:0]
+		for path, item := range items {
+			if matchAttributes(item.attributes, attributes) {
+				paths = append(paths, path)
+			}
+		}
+	}
+	for _, path := range paths {
+		if err := s.exportItem(path); err != nil {
+			return nil, fmt.Errorf("export indexed item: %w", err)
+		}
+	}
+	return paths, nil
 }
 
 func (s *server) GetSecrets(paths []dbus.ObjectPath, session dbus.ObjectPath, sender dbus.Sender) (map[dbus.ObjectPath]Secret, *dbus.Error) {
@@ -700,12 +830,45 @@ func (c *collectionObject) Delete(sender dbus.Sender) (dbus.ObjectPath, *dbus.Er
 	if err != nil {
 		return "/", listItemsDBusError(err)
 	}
-	if s.exists {
+	if err := s.recoverPendingIndex(); err != nil {
+		return "/", dbus.MakeFailedError(err)
+	}
+	needsRemoval := s.exists
+	if !needsRemoval && s.index != nil {
+		hash, err := s.index.readHash()
+		if err != nil {
+			return "/", dbus.MakeFailedError(fmt.Errorf("read recovery state: %w", err))
+		}
+		needsRemoval = hash != ""
+	}
+	if needsRemoval {
+		var target map[string]bool
+		if s.index != nil {
+			target, err = s.index.prepare(nil)
+			if err != nil {
+				return "/", dbus.MakeFailedError(fmt.Errorf("prepare login index: %w", err))
+			}
+		}
 		if err := s.backend.Remove(); err != nil {
-			s.loaded = false
-			cleanupErr := s.backend.Apply(nil)
-			s.closeBackend()
-			return "/", dbus.MakeFailedError(errors.Join(fmt.Errorf("remove collection: %w", err), cleanupErr))
+			if s.index != nil && (errors.Is(err, errSecstoreBeforeWrite) || errors.Is(err, errSecstoreUnchanged)) {
+				err = errors.Join(err, s.index.abort())
+			}
+			if errors.Is(err, errSecstoreNeedsUnlock) {
+				s.clearWriteHashOnUnlock = true
+				s.loaded = false
+				cleanupErr := s.backend.Apply(nil)
+				s.closeBackend()
+				return "/", dbus.MakeFailedError(errors.Join(fmt.Errorf("remove collection: %w", err), cleanupErr))
+			}
+			return "/", dbus.MakeFailedError(fmt.Errorf("remove collection: %w", err))
+		}
+		if s.index != nil {
+			if err := s.index.finish(target); err != nil {
+				s.loaded = false
+				cleanupErr := s.backend.Apply(nil)
+				s.closeBackend()
+				return "/", dbus.MakeFailedError(errors.Join(fmt.Errorf("collection removed but index update failed: %w", err), cleanupErr))
+			}
 		}
 	}
 	s.exists = false
@@ -831,8 +994,17 @@ func (c *collectionObject) CreateItem(properties map[string]dbus.Variant, secret
 
 func (c *collectionObject) SearchItems(attributes map[string]string) ([]dbus.ObjectPath, *dbus.Error) {
 	s := c.server
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.index != nil {
+		paths, err := s.searchIndex(attributes)
+		if err != nil {
+			return nil, dbus.MakeFailedError(err)
+		}
+		return paths, nil
+	}
 	items, err := s.listItems()
 	if err != nil {
 		return nil, listItemsDBusError(err)
@@ -1358,6 +1530,8 @@ func (s *server) runUnlockFlow(flow *unlockFlow) {
 		}
 	}
 
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.unlockFlow != flow || len(flow.prompts) == 0 {
@@ -1578,6 +1752,19 @@ func run(debug bool) error {
 	}
 	s := newPersistentServer()
 	s.conn = conn
+	index, err := newIndexStore()
+	if err != nil {
+		return fmt.Errorf("configure login index: %w", err)
+	}
+	s.index = index
+	backend, ok := s.backend.(*secstoreBackend)
+	if !ok {
+		return errors.New("persistent server requires a secstore backend")
+	}
+	backend.index = index
+	if err := index.cleanupStages(); err != nil {
+		return fmt.Errorf("clean index staging files: %w", err)
+	}
 	if err := s.backend.Apply(nil); err != nil {
 		return fmt.Errorf("clear stale login keys: %w", err)
 	}

@@ -49,6 +49,7 @@ type secstoreBackend struct {
 	requestPIN      func() (string, error)
 	connect         func([]byte, func() (string, error)) (secstoreSession, []byte, error)
 	beforeWrite     func() error
+	index           *indexStore
 }
 
 type secstoreSession interface {
@@ -326,6 +327,7 @@ func loadSecstoreSession(session secstoreSession, fileKey []byte) (collectionMet
 }
 
 func (b *secstoreBackend) Save(metadata collectionMetadata, records []*storedRecord) (err error) {
+	started := false
 	withSecretMode(func() {
 		var session secstoreSession
 		var fileKey []byte
@@ -335,17 +337,39 @@ func (b *secstoreBackend) Save(metadata collectionMetadata, records []*storedRec
 		}
 		defer session.Close()
 		defer secstore.EraseKey(fileKey)
+		var before secstoreSnapshot
+		before, err = readSecstoreSnapshot(session)
+		if err != nil {
+			return
+		}
+		defer clear(before.data)
+		var plain, encrypted []byte
+		plain, err = serializeKeyring(metadata, records)
+		if err != nil {
+			return
+		}
+		defer clear(plain)
+		encrypted, err = secstore.Encrypt(plain, fileKey)
+		if err != nil {
+			err = fmt.Errorf("encrypt secstore keyring: %w", err)
+			return
+		}
+		defer clear(encrypted)
 		if b.beforeWrite != nil {
 			if err = b.beforeWrite(); err != nil {
 				return
 			}
 		}
-		err = saveSecstoreSession(metadata, records, session, fileKey)
+		err = b.writeSnapshot(session, before, secstoreSnapshot{exists: true, data: encrypted}, &started)
 	})
+	if err != nil && !started {
+		err = errors.Join(errSecstoreBeforeWrite, err)
+	}
 	return err
 }
 
 func (b *secstoreBackend) Remove() (err error) {
+	started := false
 	withSecretMode(func() {
 		var session secstoreSession
 		var fileKey []byte
@@ -355,13 +379,26 @@ func (b *secstoreBackend) Remove() (err error) {
 		}
 		defer session.Close()
 		defer secstore.EraseKey(fileKey)
+		var before secstoreSnapshot
+		before, err = readSecstoreSnapshot(session)
+		if err != nil {
+			return
+		}
+		defer clear(before.data)
 		if b.beforeWrite != nil {
 			if err = b.beforeWrite(); err != nil {
 				return
 			}
 		}
-		err = removeSecstoreFile(session)
+		if before.exists {
+			err = b.writeSnapshot(session, before, secstoreSnapshot{}, &started)
+		} else {
+			err = b.checkPendingHash(before)
+		}
 	})
+	if err != nil && !started {
+		err = errors.Join(errSecstoreBeforeWrite, err)
+	}
 	return err
 }
 
@@ -382,67 +419,6 @@ func (b *secstoreBackend) connectWithCredentials(password []byte, promptPIN func
 		return b.connect(password, promptPIN)
 	}
 	return openSecstoreWithCredentials(password, promptPIN)
-}
-
-func removeSecstoreFile(session secstoreSession) error {
-	files, err := session.Files()
-	if err != nil {
-		return fmt.Errorf("list secstore files before removal: %w", err)
-	}
-	found := false
-	for _, file := range files {
-		if file.Name == keyringFileName {
-			found = true
-			break
-		}
-	}
-	if !found {
-		return nil
-	}
-	if err := session.Remove(keyringFileName); err != nil {
-		return fmt.Errorf("remove secstore %q: %w", keyringFileName, err)
-	}
-	files, err = session.Files()
-	if err != nil {
-		return fmt.Errorf("verify secstore %q removal: %w", keyringFileName, err)
-	}
-	for _, file := range files {
-		if file.Name == keyringFileName {
-			return fmt.Errorf("secstore %q still exists after removal", keyringFileName)
-		}
-	}
-	return nil
-}
-
-func saveSecstoreSession(metadata collectionMetadata, records []*storedRecord, session secstoreSession, fileKey []byte) error {
-	plain, err := serializeKeyring(metadata, records)
-	if err != nil {
-		return err
-	}
-	defer clear(plain)
-
-	encrypted, err := secstore.Encrypt(plain, fileKey)
-	if err != nil {
-		return fmt.Errorf("encrypt secstore %q: %w", keyringFileName, err)
-	}
-	if err := session.PutFile(keyringFileName, encrypted); err != nil {
-		return fmt.Errorf("write secstore %q: %w", keyringFileName, err)
-	}
-
-	written, err := session.GetFile(keyringFileName, 0)
-	if err != nil {
-		return fmt.Errorf("verify secstore %q after write: %w", keyringFileName, err)
-	}
-	defer clear(written)
-	verified, err := secstore.Decrypt(written, fileKey)
-	if err != nil {
-		return fmt.Errorf("decrypt secstore %q after write: %w", keyringFileName, err)
-	}
-	defer clear(verified)
-	if !bytes.Equal(verified, plain) {
-		return fmt.Errorf("secstore %q did not retain the written contents", keyringFileName)
-	}
-	return nil
 }
 
 func (secstoreBackend) Apply(records []*storedRecord) error {
@@ -479,11 +455,7 @@ func (secstoreBackend) List() ([]*itemRecord, error) {
 	return parseFactotumList(contents)
 }
 
-func openSecstoreWithCredentials(password []byte, promptPIN func() (string, error)) (*secstore.Secstore, []byte, error) {
-	defer secstore.EraseKey(password)
-	if len(password) == 0 {
-		return nil, nil, errors.New("secstore password is empty")
-	}
+func secstoreUser() (string, error) {
 	username := os.Getenv("SECSTORE_USER")
 	if username == "" {
 		current, err := user.Current()
@@ -495,7 +467,19 @@ func openSecstoreWithCredentials(password []byte, promptPIN func() (string, erro
 		}
 	}
 	if username == "" {
-		return nil, nil, errors.New("cannot determine secstore user; set SECSTORE_USER")
+		return "", errors.New("cannot determine secstore user; set SECSTORE_USER")
+	}
+	return username, nil
+}
+
+func openSecstoreWithCredentials(password []byte, promptPIN func() (string, error)) (*secstore.Secstore, []byte, error) {
+	defer secstore.EraseKey(password)
+	if len(password) == 0 {
+		return nil, nil, errors.New("secstore password is empty")
+	}
+	username, err := secstoreUser()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	address, err := secstoreAddress(os.Getenv("secstore"))
