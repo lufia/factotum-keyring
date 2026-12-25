@@ -75,8 +75,27 @@ other D-Bus metadata. Its session key is cleared on close or disconnect, but
 Go's big integer operations are not constant-time and their temporary memory
 cannot be reliably erased.
 
-While locked, item metadata is not available, so `Service.SearchItems` cannot
-report matching locked items. Sessions are bound to the D-Bus client that
+Locked searches use per-item indexes under
+`$XDG_STATE_HOME/factotum-keyring` (or `~/.local/state/factotum-keyring` when
+`XDG_STATE_HOME` is unset or relative), separated by secstore address and user.
+Indexes contain attribute names and SHA-256 hashes of attribute values, not
+secrets. Names, item counts and guessable attribute values can still be exposed.
+Missing indexes produce no matches; unlocking rebuilds them from secstore.
+An interrupted index update leaves a `.tmp` file: the next search asks for
+credentials and rebuilds the indexes before returning. Other item metadata
+remains unavailable while locked.
+
+Writes first retain the existing encrypted secstore file in memory. An
+uncertain write is checked against the old and new contents; unexpected
+contents trigger one attempt to restore the old file. A per-collection
+`keyring.login.hash` records a pending write to detect a delayed update at the
+next save, including after a restart. This check cannot prevent a still later
+write: if a failed write of B takes effect after a subsequent save of C has
+checked and written its contents, B can overwrite C. Only one client may modify
+the secstore keyring, and system backups are needed for recovery if the
+secstore state cannot be determined or restored.
+
+Sessions are bound to the D-Bus client that
 opened them; other clients cannot use or close them, and sessions are removed
 when their client disconnects. Unlock prompts are coalesced while authentication
 is in progress.

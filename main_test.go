@@ -117,6 +117,25 @@ func TestCreateItemWritePromptDistinguishesCreateAndReplace(t *testing.T) {
 	}
 }
 
+func waitForClientDisconnect(t *testing.T, conn *dbus.Conn, sender string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var owned bool
+		err := conn.BusObject().Call("org.freedesktop.DBus.NameHasOwner", 0, sender).Store(&owned)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !owned {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("client %s did not disconnect", sender)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestWriteRequesterAndSenderGuard(t *testing.T) {
 	if os.Getenv("KEYRING_DBUS_INTEGRATION_TEST") != "1" {
 		t.Skip("requires an isolated D-Bus session")
@@ -159,6 +178,7 @@ func TestWriteRequesterAndSenderGuard(t *testing.T) {
 	if err := clientConn.Close(); err != nil {
 		t.Fatal(err)
 	}
+	waitForClientDisconnect(t, serverConn, sender)
 	if err := guard(); err == nil {
 		t.Fatal("guard accepted a disconnected client")
 	}
@@ -242,6 +262,7 @@ func TestMutationsAbortWhenRequesterDisconnectsBeforeWrite(t *testing.T) {
 				if err := clientConn.Close(); err != nil {
 					return err
 				}
+				waitForClientDisconnect(t, serverConn, sender)
 				return s.writeGuard()
 			}
 
@@ -716,6 +737,33 @@ func TestUnlockPromptCoalescesAndRequestsOptionalPIN(t *testing.T) {
 	}
 	if len(s.prompts) != 0 {
 		t.Fatalf("completed prompts remain exported: %v", s.prompts)
+	}
+}
+
+func TestUnlockSerializesIndexRecoveryDuringPIN(t *testing.T) {
+	backend := &credentialTestBackend{testKeyringBackend: &testKeyringBackend{}, needsPIN: true}
+	s := newServer()
+	s.backend = backend
+	var available bool
+	s.pinentry = func(_, _, prompt string) (string, error) {
+		if strings.Contains(prompt, "PIN") {
+			available = s.writeMu.TryLock()
+			if available {
+				s.writeMu.Unlock()
+			}
+		}
+		return "test", nil
+	}
+	_, path, err := s.Unlock([]dbus.ObjectPath{loginCollectionPath}, testSender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prompts[path].Prompt("", testSender); err != nil {
+		t.Fatal(err)
+	}
+	waitForUnlockFlow(t, s)
+	if available || !s.loaded {
+		t.Fatalf("write lock available during PIN = %v; loaded = %v", available, s.loaded)
 	}
 }
 
@@ -1325,7 +1373,7 @@ func TestSetSecretRejectsParameters(t *testing.T) {
 	}
 }
 
-func TestDeleteCollectionRemovalFailureLocksCollection(t *testing.T) {
+func TestDeleteCollectionRemovalFailureKeepsCollectionLoaded(t *testing.T) {
 	backend := &testKeyringBackend{}
 	s := newServer()
 	session := openTestSession(t, s)
@@ -1340,8 +1388,8 @@ func TestDeleteCollectionRemovalFailureLocksCollection(t *testing.T) {
 	if _, err := s.login.Delete(testSender); err == nil {
 		t.Fatal("Delete ignored secstore removal failure")
 	}
-	if s.loaded || len(backend.items) != 0 || !backend.exists {
-		t.Fatal("failed delete did not lock or preserved file disappeared")
+	if !s.loaded || len(backend.items) != 1 || !backend.exists {
+		t.Fatal("failed delete did not preserve the loaded collection and file")
 	}
 }
 
