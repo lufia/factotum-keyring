@@ -1,6 +1,6 @@
 [Unit]
 Description=factotum-keyring
-Documentation=godoc
+Documentation=https://pkg.go.dev/github.com/lufia/factotum-keyring
 PartOf=graphical-session.target
 After=graphical-session.target
 
